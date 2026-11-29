@@ -1,0 +1,294 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated user account metadata isolated per UID.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Authentication UID matching the document ID."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 320,
+          "description": "Verified account email address."
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "User display name."
+        },
+        "photoURL": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Profile avatar URL."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": ["uid", "email", "displayName", "createdAt", "updatedAt"]
+    },
+    "ChatSession": {
+      "title": "ChatSession",
+      "description": "Persistent J.A.R.V.I.S. conversation thread belonging to a specific signed-in user.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique chat identifier matching the document ID."
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase Auth UID."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 140,
+          "description": "Conversation title shown in the history drawer."
+        },
+        "preview": {
+          "type": "string",
+          "maxLength": 240,
+          "description": "Short excerpt of the latest message."
+        },
+        "searchText": {
+          "type": "string",
+          "maxLength": 20000,
+          "description": "Lowercase searchable transcript index of the chat."
+        },
+        "messageCount": {
+          "type": "integer",
+          "description": "Total number of messages in this chat session."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-activity timestamp."
+        }
+      },
+      "required": ["id", "ownerId", "title", "preview", "searchText", "messageCount", "createdAt", "updatedAt"]
+    },
+    "ChatMessageRecord": {
+      "title": "ChatMessageRecord",
+      "description": "Individual message inside a user chat session subcollection.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Message ID matching document ID."
+        },
+        "chatId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Parent chat ID."
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase Auth UID."
+        },
+        "sender": {
+          "type": "string",
+          "enum": ["user", "jarvis"],
+          "maxLength": 16,
+          "description": "Message author role."
+        },
+        "text": {
+          "type": "string",
+          "maxLength": 16000,
+          "description": "Message text content."
+        },
+        "timestamp": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "ISO-8601 display timestamp."
+        },
+        "orderIndex": {
+          "type": "integer",
+          "description": "Chronological ordering index within the chat."
+        },
+        "websiteId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Optional generated website ID."
+        },
+        "websiteTitle": {
+          "type": "string",
+          "maxLength": 140,
+          "description": "Optional generated website title."
+        },
+        "websiteSummary": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Optional generated website summary."
+        },
+        "websiteHtml": {
+          "type": "string",
+          "maxLength": 250000,
+          "description": "Optional generated website HTML payload."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        }
+      },
+      "required": ["id", "chatId", "ownerId", "sender", "text", "timestamp", "orderIndex", "createdAt"]
+    },
+    "AssistantPreferences": {
+      "title": "AssistantPreferences",
+      "description": "User-configurable conversational personality settings (humor, sarcasm, verbosity, formality) synced across sessions.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Preference document ID (e.g. assistant)."
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase Auth UID."
+        },
+        "humor": {
+          "type": "integer",
+          "description": "Humor intensity from 0 to 100."
+        },
+        "sarcasm": {
+          "type": "integer",
+          "description": "Dry wit / sarcasm intensity from 0 to 100."
+        },
+        "responseLength": {
+          "type": "string",
+          "enum": ["kurz", "ausgewogen", "ausfuehrlich"],
+          "maxLength": 24,
+          "description": "Preferred response length."
+        },
+        "formality": {
+          "type": "string",
+          "enum": ["du", "sie"],
+          "maxLength": 16,
+          "description": "Preferred German address mode."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": ["id", "ownerId", "humor", "sarcasm", "responseLength", "formality", "createdAt", "updatedAt"]
+    },
+    "UserMemoryRecord": {
+      "title": "UserMemoryRecord",
+      "description": "Persistent user communication preference or learned habit isolated per user.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Memory ID matching document ID."
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase Auth UID."
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 600,
+          "description": "Remembered user communication preference or fact."
+        },
+        "category": {
+          "type": "string",
+          "enum": ["Arbeitszeiten", "Kommunikation", "Gewohnheit", "Kontakt", "Persönlich"],
+          "maxLength": 32,
+          "description": "Memory category."
+        },
+        "source": {
+          "type": "string",
+          "enum": ["Sprachbefehl", "E-Mail-Analyse", "Kalender-Muster", "Manuell", "Gespräch"],
+          "maxLength": 32,
+          "description": "Origin of memory."
+        },
+        "confidence": {
+          "type": "integer",
+          "description": "Confidence percentage (0-100)."
+        },
+        "learnedAt": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "ISO timestamp when learned."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": ["id", "ownerId", "text", "category", "source", "confidence", "learnedAt", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user profile documents keyed by Firebase Auth UID."
+    },
+    "/users/{userId}/chats/{chatId}": {
+      "schema": { "$ref": "#/entities/ChatSession" },
+      "description": "Account-scoped J.A.R.V.I.S. chat sessions with searchable metadata."
+    },
+    "/users/{userId}/chats/{chatId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/ChatMessageRecord" },
+      "description": "Ordered messages belonging to a specific user chat session."
+    },
+    "/users/{userId}/preferences/{prefId}": {
+      "schema": { "$ref": "#/entities/AssistantPreferences" },
+      "description": "Configurable personality profile per signed-in user."
+    },
+    "/users/{userId}/memories/{memoryId}": {
+      "schema": { "$ref": "#/entities/UserMemoryRecord" },
+      "description": "Persistent user communication preferences and learned habits."
+    }
+  }
+}
