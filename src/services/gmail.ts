@@ -31,6 +31,11 @@ export interface EmailMessage {
   };
   emergencyDispatched?: boolean;
   discordAlertSent?: boolean;
+  isCustomerInquiry?: boolean;
+  inquiryStatus?: 'draft_ready' | 'unklar' | 'not_inquiry';
+  matchedOffer?: string;
+  clarificationQuestion?: string;
+  proposedSlot?: string;
 }
 
 const decodeBase64Utf8 = (base64Url: string): string => {
@@ -270,5 +275,57 @@ export const markEmailAsRead = async (messageId: string): Promise<void> => {
     }
   } catch (err) {
     console.warn('Mark email as read warning:', err);
+  }
+};
+
+export const markEmailAsUnread = async (messageId: string): Promise<void> => {
+  const token = await getAccessToken();
+  if (!token) throw new Error('Nicht authentifiziert.');
+
+  const res = await fetch(
+    `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(messageId)}/modify`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        addLabelIds: ['UNREAD'],
+      }),
+    }
+  );
+  if (res.status === 401) {
+    setAccessTokenInMemory(null);
+    throw new Error('Google-Sitzung abgelaufen. Bitte erneut verbinden.');
+  }
+  if (!res.ok) {
+    throw new Error('E-Mail konnte nicht als ungelesen markiert werden.');
+  }
+};
+
+export const archiveEmail = async (messageId: string): Promise<void> => {
+  const token = await getAccessToken();
+  if (!token) throw new Error('Nicht authentifiziert.');
+
+  const res = await fetch(
+    `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(messageId)}/modify`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        removeLabelIds: ['INBOX'],
+      }),
+    }
+  );
+  if (res.status === 401) {
+    setAccessTokenInMemory(null);
+    throw new Error('Google-Sitzung abgelaufen. Bitte erneut verbinden.');
+  }
+  if (!res.ok) {
+    throw new Error('E-Mail konnte nicht archiviert werden.');
   }
 };

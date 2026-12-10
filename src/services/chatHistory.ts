@@ -29,6 +29,10 @@ export interface ChatMessage {
     description?: string;
     payload?: any;
   }>;
+  sources?: Array<{
+    title: string;
+    uri: string;
+  }>;
 }
 
 // Volumetric bounds strictly synced with firebase-blueprint.json & firestore.rules

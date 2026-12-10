@@ -1527,6 +1527,7 @@ export function useJarvisVoice({
         audioContextRef.current.resume().catch(() => {});
       }
       if (
+        isAlwaysListeningRef.current &&
         !isListeningRef.current &&
         !isRecordingFallbackRef.current &&
         !isSpeakingRef.current &&
@@ -1552,13 +1553,20 @@ export function useJarvisVoice({
     };
   }, [ensureAlwaysListeningActive]);
 
-  // Keep toggleAlwaysListening active if invoked externally (always-on mode)
+  // Toggle Always-Listening cleanly between paused and active states
   const toggleAlwaysListening = useCallback(async () => {
     if (isSpeakingRef.current) {
       stopSpeaking();
     }
+    if (isAlwaysListeningRef.current) {
+      isAlwaysListeningRef.current = false;
+      setIsAlwaysListening(false);
+      stopListening();
+      return;
+    }
+    manualStopRef.current = false;
     await ensureAlwaysListeningActive();
-  }, [ensureAlwaysListeningActive, stopSpeaking]);
+  }, [ensureAlwaysListeningActive, stopListening, stopSpeaking]);
 
   // Sanitize residual markdown/symbols so TTS never speaks asterisks or formatting artifacts
   const sanitizeForSpeech = (raw: string): string => {
@@ -1742,7 +1750,7 @@ export function useJarvisVoice({
       const ttsFetchTimeout = window.setTimeout(() => {
         timedOut = true;
         abortController.abort();
-      }, 3400);
+      }, 5400);
       const profile = voiceProfileRef.current;
 
       (async () => {

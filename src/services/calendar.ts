@@ -59,6 +59,20 @@ export const listCalendarEvents = async (
   }));
 };
 
+function normalizeCalendarDateTime(raw: string, fallbackOffsetMs = 0): string {
+  const trimmed = String(raw || '').trim().replace(' ', 'T');
+  if (!trimmed) {
+    return new Date(Date.now() + fallbackOffsetMs).toISOString();
+  }
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    return `${trimmed}T09:00:00`;
+  }
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(trimmed)) {
+    return `${trimmed}:00`;
+  }
+  return trimmed;
+}
+
 export const createCalendarEvent = async ({
   summary,
   startDateTime,
@@ -75,6 +89,11 @@ export const createCalendarEvent = async ({
   const token = await getAccessToken();
   if (!token) throw new Error('Nicht authentifiziert.');
 
+  const safeStart = normalizeCalendarDateTime(startDateTime, 3600000);
+  const safeEnd = endDateTime
+    ? normalizeCalendarDateTime(endDateTime, 7200000)
+    : new Date((Date.parse(safeStart) || Date.now() + 3600000) + 3600000).toISOString();
+
   const res = await fetch(
     'https://www.googleapis.com/calendar/v3/calendars/primary/events',
     {
@@ -87,8 +106,8 @@ export const createCalendarEvent = async ({
         summary,
         description,
         location,
-        start: { dateTime: startDateTime },
-        end: { dateTime: endDateTime },
+        start: { dateTime: safeStart, timeZone: 'Europe/Berlin' },
+        end: { dateTime: safeEnd, timeZone: 'Europe/Berlin' },
       }),
     }
   );

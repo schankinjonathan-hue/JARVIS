@@ -9,12 +9,11 @@ export interface GoogleTask {
   updated?: string;
 }
 
-export const listGoogleTasks = async (): Promise<GoogleTask[]> => {
-  const token = await getAccessToken();
-  if (!token) return [];
+let cachedPrimaryListId: string | null = null;
 
+async function resolvePrimaryTaskListId(token: string): Promise<string> {
+  if (cachedPrimaryListId) return cachedPrimaryListId;
   try {
-    // 1. Get primary tasklist
     const listsRes = await fetch(
       'https://tasks.googleapis.com/tasks/v1/users/@me/lists',
       {
@@ -23,20 +22,37 @@ export const listGoogleTasks = async (): Promise<GoogleTask[]> => {
     );
     if (listsRes.status === 401) {
       setAccessTokenInMemory(null);
-      return [];
+      return '@default';
     }
-    if (!listsRes.ok) return [];
-    const listsData = await listsRes.json();
-    const primaryListId = listsData.items?.[0]?.id || '@default';
+    if (listsRes.ok) {
+      const listsData = await listsRes.json();
+      const firstId = listsData.items?.[0]?.id;
+      if (firstId) {
+        cachedPrimaryListId = firstId;
+        return firstId;
+      }
+    }
+  } catch {
+    // Fallback to @default
+  }
+  return '@default';
+}
 
-    // 2. Fetch tasks
+export const listGoogleTasks = async (): Promise<GoogleTask[]> => {
+  const token = await getAccessToken();
+  if (!token) return [];
+
+  try {
+    const primaryListId = await resolvePrimaryTaskListId(token);
+
     const tasksRes = await fetch(
-      `https://tasks.googleapis.com/tasks/v1/lists/${primaryListId}/tasks?maxResults=25&showCompleted=true`,
+      `https://tasks.googleapis.com/tasks/v1/lists/${encodeURIComponent(primaryListId)}/tasks?maxResults=40&showCompleted=true&showHidden=true`,
       {
         headers: { Authorization: `Bearer ${token}` },
       }
     );
     if (tasksRes.status === 401) {
+      cachedPrimaryListId = null;
       setAccessTokenInMemory(null);
       return [];
     }
@@ -68,8 +84,9 @@ export const createGoogleTask = async ({
   const token = await getAccessToken();
   if (!token) throw new Error('Nicht authentifiziert.');
 
+  const primaryListId = await resolvePrimaryTaskListId(token);
   const res = await fetch(
-    'https://tasks.googleapis.com/tasks/v1/lists/@default/tasks',
+    `https://tasks.googleapis.com/tasks/v1/lists/${encodeURIComponent(primaryListId)}/tasks`,
     {
       method: 'POST',
       headers: {
@@ -85,6 +102,7 @@ export const createGoogleTask = async ({
   );
 
   if (res.status === 401) {
+    cachedPrimaryListId = null;
     setAccessTokenInMemory(null);
     throw new Error('Google-Sitzung abgelaufen. Bitte neu verbinden.');
   }
@@ -104,8 +122,9 @@ export const toggleGoogleTaskStatus = async (
   const token = await getAccessToken();
   if (!token) throw new Error('Nicht authentifiziert.');
 
+  const primaryListId = await resolvePrimaryTaskListId(token);
   const res = await fetch(
-    `https://tasks.googleapis.com/tasks/v1/lists/@default/tasks/${encodeURIComponent(taskId)}`,
+    `https://tasks.googleapis.com/tasks/v1/lists/${encodeURIComponent(primaryListId)}/tasks/${encodeURIComponent(taskId)}`,
     {
       method: 'PATCH',
       headers: {
@@ -119,6 +138,7 @@ export const toggleGoogleTaskStatus = async (
   );
 
   if (res.status === 401) {
+    cachedPrimaryListId = null;
     setAccessTokenInMemory(null);
     throw new Error('Google-Sitzung abgelaufen. Bitte neu verbinden.');
   }
@@ -126,5 +146,30 @@ export const toggleGoogleTaskStatus = async (
   if (!res.ok) {
     const errorData = await res.json().catch(() => ({}));
     throw new Error(errorData.error?.message || 'Aufgabenstatus konnte nicht aktualisiert werden.');
+  }
+};
+
+export const deleteGoogleTask = async (taskId: string): Promise<void> => {
+  const token = await getAccessToken();
+  if (!token) throw new Error('Nicht authentifiziert.');
+
+  const primaryListId = await resolvePrimaryTaskListId(token);
+  const res = await fetch(
+    `https://tasks.googleapis.com/tasks/v1/lists/${encodeURIComponent(primaryListId)}/tasks/${encodeURIComponent(taskId)}`,
+    {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${token}` },
+    }
+  );
+
+  if (res.status === 401) {
+    cachedPrimaryListId = null;
+    setAccessTokenInMemory(null);
+    throw new Error('Google-Sitzung abgelaufen. Bitte neu verbinden.');
+  }
+
+  if (!res.ok && res.status !== 404) {
+    const errorData = await res.json().catch(() => ({}));
+    throw new Error(errorData.error?.message || 'Aufgabe konnte nicht gelöscht werden.');
   }
 };

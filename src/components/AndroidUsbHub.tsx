@@ -35,6 +35,7 @@ export const AndroidUsbHub: React.FC<Props> = ({ onNotifyJarvis }) => {
   const [logs, setLogs] = useState<AdbLogEntry[]>([]);
   const [isConnecting, setIsConnecting] = useState(false);
   const [shellInput, setShellInput] = useState('');
+  const [phoneTextInput, setPhoneTextInput] = useState('');
   const [actionFeedback, setActionFeedback] = useState<string | null>(null);
   const isWebUsbSupported = androidUsb.isWebUsbSupported();
 
@@ -138,22 +139,17 @@ export const AndroidUsbHub: React.FC<Props> = ({ onNotifyJarvis }) => {
             <Smartphone className="w-5 h-5" />
           </div>
           <div>
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 text-xs text-slate-400">
               <h2 className="text-base font-bold text-white tracking-wide">
-                Stark Android USB-Control
+                Android USB-Steuerung
               </h2>
-              <span
-                className={`px-2 py-0.5 rounded text-[10px] font-mono font-bold border ${
-                  device
-                    ? 'bg-emerald-950 text-emerald-300 border-emerald-500/60'
-                    : 'bg-slate-900 text-slate-400 border-slate-700'
-                }`}
-              >
-                {device ? 'USB VERBUNDEN (ADB)' : 'KEIN GERÄT'}
+              <span aria-hidden="true">·</span>
+              <span className={device ? 'text-emerald-400 font-medium' : 'text-slate-400'}>
+                {device ? 'Verbunden (ADB)' : 'Kein Gerät'}
               </span>
             </div>
             <p className="text-xs text-slate-400 mt-0.5">
-              Hardware-Steuerung Ihres Android-Smartphones über WebUSB & Android Debug Bridge.
+              Hardware-Steuerung Ihres Android-Smartphones über WebUSB und Android Debug Bridge.
             </p>
           </div>
         </div>
@@ -402,6 +398,38 @@ export const AndroidUsbHub: React.FC<Props> = ({ onNotifyJarvis }) => {
                   </button>
                 </div>
               </div>
+              {/* Quick Text Input to Phone */}
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  const msg = phoneTextInput.trim();
+                  if (!msg) return;
+                  setPhoneTextInput('');
+                  try {
+                    const escaped = msg.replace(/'/g, '').replace(/\s+/g, '%s');
+                    await androidUsb.executeShellCommand(`shell input text '${escaped}'`);
+                    triggerFeedback(`Text an Smartphone gesendet: „${msg}“`);
+                  } catch (err: any) {
+                    triggerFeedback(err?.message || 'Texteingabe fehlgeschlagen.');
+                  }
+                }}
+                className="pt-2 border-t border-slate-800/80 flex gap-2"
+              >
+                <input
+                  type="text"
+                  value={phoneTextInput}
+                  onChange={(e) => setPhoneTextInput(e.target.value)}
+                  placeholder="Text direkt auf Smartphone tippen..."
+                  className="flex-1 min-w-0 px-3 py-1.5 rounded-xl bg-slate-900 border border-slate-700 focus:border-cyan-400 focus:outline-none text-xs text-white placeholder-slate-500"
+                />
+                <button
+                  type="submit"
+                  disabled={!phoneTextInput.trim()}
+                  className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-cyan-300 text-xs font-semibold transition cursor-pointer disabled:opacity-40 whitespace-nowrap shrink-0"
+                >
+                  Tippen
+                </button>
+              </form>
             </div>
           </div>
 
@@ -412,12 +440,13 @@ export const AndroidUsbHub: React.FC<Props> = ({ onNotifyJarvis }) => {
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2">
                   <Camera className="w-4 h-4 text-cyan-400" />
-                  <h4 className="text-xs font-bold font-mono text-white tracking-wider">
-                    BILDSCHIRM & LIVE-VORSCHAU
+                  <h4 className="text-xs font-bold text-white">
+                    Bildschirm & Vorschau
                   </h4>
                 </div>
 
                 <button
+                  type="button"
                   onClick={handleTakeScreenshot}
                   className="px-3 py-1 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/50 text-cyan-300 text-xs font-mono font-bold flex items-center gap-1.5 transition cursor-pointer"
                 >
@@ -432,6 +461,7 @@ export const AndroidUsbHub: React.FC<Props> = ({ onNotifyJarvis }) => {
                   <img
                     src={device.lastScreenshot}
                     alt="Smartphone Screenshot"
+                    referrerPolicy="no-referrer"
                     className="h-full object-contain rounded-lg shadow-lg border border-cyan-500/30"
                   />
                 ) : (
@@ -440,10 +470,6 @@ export const AndroidUsbHub: React.FC<Props> = ({ onNotifyJarvis }) => {
                     <p className="text-xs font-mono text-slate-400">Kein Screenshot im Speicher</p>
                   </div>
                 )}
-
-                <div className="absolute top-2 right-2 px-2 py-0.5 rounded text-[9px] font-mono bg-slate-950/80 text-cyan-400 border border-cyan-500/30">
-                  ADB READY
-                </div>
               </div>
             </div>
 
@@ -452,7 +478,7 @@ export const AndroidUsbHub: React.FC<Props> = ({ onNotifyJarvis }) => {
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2 font-mono text-xs text-cyan-400">
                   <Terminal className="w-3.5 h-3.5" />
-                  <span className="font-bold">ADB SHELL KONSOLE</span>
+                  <span className="font-bold">ADB Shell Konsole</span>
                 </div>
                 <span className="text-[10px] font-mono text-slate-500">USB-Debugging aktiv</span>
               </div>

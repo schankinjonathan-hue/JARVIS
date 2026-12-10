@@ -2,6 +2,7 @@ import express from 'express';
 import http from 'http';
 import dotenv from 'dotenv';
 import path from 'path';
+import fs from 'fs';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, Type, ThinkingLevel, Modality, LiveServerMessage } from '@google/genai';
 import { WebSocketServer, WebSocket } from 'ws';
@@ -11,8 +12,30 @@ dotenv.config();
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+function resolveCliArgValue(flag: string): string | undefined {
+  const args = process.argv.slice(2);
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === flag && i + 1 < args.length) {
+      return args[i + 1];
+    }
+    if (arg.startsWith(`${flag}=`)) {
+      return arg.slice(flag.length + 1);
+    }
+  }
+  return undefined;
+}
+
 const app = express();
-const port = 3000;
+const cliPort = Number(resolveCliArgValue('--port'));
+const envPort = Number(process.env.PORT);
+const port =
+  Number.isFinite(cliPort) && cliPort > 0
+    ? cliPort
+    : process.env.NODE_ENV === 'production' && Number.isFinite(envPort) && envPort > 0
+      ? envPort
+      : 3000;
+const listenHost = resolveCliArgValue('--host') || '0.0.0.0';
 
 app.use(express.json({ limit: '25mb' }));
 
@@ -72,13 +95,25 @@ function isModelUnavailableError(err: any): boolean {
 }
 
 function isTransientGeminiError(err: any): boolean {
+  const status = Number(err?.status || err?.code || 0);
+  if (status === 500 || status === 502 || status === 503 || status === 504) {
+    return true;
+  }
   const msg = String(err?.message || err || '');
   return (
     msg.includes('503') ||
+    msg.includes('500') ||
+    msg.includes('502') ||
+    msg.includes('504') ||
     msg.includes('UNAVAILABLE') ||
+    msg.includes('INTERNAL') ||
+    msg.includes('DEADLINE_EXCEEDED') ||
     msg.includes('high demand') ||
     msg.includes('overloaded') ||
+    msg.includes('Temporarily unavailable') ||
     msg.includes('ECONNRESET') ||
+    msg.includes('ECONNABORTED') ||
+    msg.includes('socket hang up') ||
     msg.includes('fetch failed')
   );
 }
@@ -121,7 +156,7 @@ async function generateWithModelFallback(
         ? transientCooledAttempts
         : quotaCooledAttempts.length > 0
           ? quotaCooledAttempts
-          : attempts;
+          : [...attempts];
 
   const invokeOnce = (attempt: { model: string; config?: Record<string, any> }, label: string) => {
     const t0 = Date.now();
@@ -138,135 +173,167 @@ async function generateWithModelFallback(
       });
   };
 
-  const requeuedModels = new Set<string>();
+  const transientRetryPool: typeof attempts = [];
+  const transientPoolModels = new Set<string>();
 
+  const runCandidateWithOptionalHedge = async (
+    attempt: { model: string; config?: Record<string, any> },
+    hedgeCandidate: { model: string; config?: Record<string, any> } | null,
+    label: string,
+    allowHedge: boolean
+  ) => {
+    let overallTimer: ReturnType<typeof setTimeout> | undefined;
+    let hedgeTimer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      if (allowHedge) {
+        const hedgeTarget = hedgeCandidate || attempt;
+        const hedgeDelayMs = customHedgeDelayMs ?? Math.min(4800, Math.round(timeoutMs * 0.42));
+        return await new Promise<any>((resolve, reject) => {
+          let settled = false;
+          const errors: any[] = [];
+          let pendingCount = 1;
+
+          const finishResolve = (res: any) => {
+            if (settled) return;
+            settled = true;
+            if (overallTimer) clearTimeout(overallTimer);
+            if (hedgeTimer) clearTimeout(hedgeTimer);
+            resolve(res);
+          };
+
+          const finishReject = (err: any) => {
+            if (settled) return;
+            settled = true;
+            if (overallTimer) clearTimeout(overallTimer);
+            if (hedgeTimer) clearTimeout(hedgeTimer);
+            reject(err);
+          };
+
+          const handleAttemptError = (err: any) => {
+            if (settled) return;
+            errors.push(err);
+            pendingCount -= 1;
+            // If hedge hasn't fired yet and primary hit an immediate 429/404/503, fail fast so loop moves on
+            if (pendingCount <= 0) {
+              finishReject(errors[errors.length - 1]);
+            }
+          };
+
+          overallTimer = setTimeout(() => {
+            finishReject(new Error(`ETIMEDOUT: ${attempt.model} exceeded ${timeoutMs}ms`));
+          }, timeoutMs);
+
+          invokeOnce(attempt, label).then(finishResolve, handleAttemptError);
+
+          hedgeTimer = setTimeout(() => {
+            if (settled) return;
+            pendingCount += 1;
+            console.info(
+              `[Gemini] ${attempt.model} pending after ${hedgeDelayMs}ms; firing parallel hedge (${hedgeTarget.model}).`
+            );
+            invokeOnce(hedgeTarget, `hedge-${hedgeTarget.model}`).then(finishResolve, handleAttemptError);
+          }, hedgeDelayMs);
+        });
+      }
+
+      const callPromise = invokeOnce(attempt, label);
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        overallTimer = setTimeout(
+          () => reject(new Error(`ETIMEDOUT: ${attempt.model} exceeded ${timeoutMs}ms`)),
+          timeoutMs
+        );
+      });
+      return await Promise.race([callPromise, timeoutPromise]);
+    } finally {
+      if (overallTimer) clearTimeout(overallTimer);
+      if (hedgeTimer) clearTimeout(hedgeTimer);
+    }
+  };
+
+  // Phase 1: Fast failover pass across every candidate (0ms delay between distinct models)
   for (let i = 0; i < orderedAttempts.length; i++) {
     const attempt = orderedAttempts[i];
     const hasAnotherCandidate = i < orderedAttempts.length - 1;
-    const isLastAttempt = !hasAnotherCandidate;
-    // Only retry transient errors multiple times on the last viable model; fail over immediately if a healthy fallback exists
-    const maxRetries = isLastAttempt ? 3 : 1;
+    const nextHealthyHedge =
+      orderedAttempts.slice(i + 1).find((c) => !getActiveModelCooldown(c.model)) ||
+      (hasAnotherCandidate ? orderedAttempts[i + 1] : null);
 
-    for (let retry = 0; retry < maxRetries; retry++) {
-      let overallTimer: ReturnType<typeof setTimeout> | undefined;
-      let hedgeTimer: ReturnType<typeof setTimeout> | undefined;
-      try {
-        if (retryOnTimeout && retry === 0 && !getActiveModelCooldown(attempt.model)) {
-          const hedgeDelayMs = customHedgeDelayMs ?? Math.min(4800, Math.round(timeoutMs * 0.42));
-          const result = await new Promise<any>((resolve, reject) => {
-            let settled = false;
-            const errors: any[] = [];
-            let pendingCount = 1;
+    try {
+      return await runCandidateWithOptionalHedge(
+        attempt,
+        nextHealthyHedge,
+        'primary',
+        retryOnTimeout && !getActiveModelCooldown(attempt.model)
+      );
+    } catch (err: any) {
+      lastError = err;
 
-            const finishResolve = (res: any) => {
-              if (settled) return;
-              settled = true;
-              if (overallTimer) clearTimeout(overallTimer);
-              if (hedgeTimer) clearTimeout(hedgeTimer);
-              resolve(res);
-            };
+      if (isQuotaError(err)) {
+        const cooldownMs = Math.min(Math.max(parseRetryDelayMs(err), 60_000), 60 * 60 * 1000);
+        setModelCooldown(attempt.model, cooldownMs, 'quota');
+        console.info(
+          `[Gemini] ${attempt.model} quota exhausted, cooling down for ${Math.round(cooldownMs / 1000)}s and switching model.`
+        );
+        continue;
+      }
 
-            const finishReject = (err: any) => {
-              if (settled) return;
-              settled = true;
-              if (overallTimer) clearTimeout(overallTimer);
-              if (hedgeTimer) clearTimeout(hedgeTimer);
-              reject(err);
-            };
+      if (isModelUnavailableError(err)) {
+        setModelCooldown(attempt.model, 24 * 60 * 60 * 1000, 'unavailable');
+        console.info(`[Gemini] ${attempt.model} unavailable, switching model.`);
+        continue;
+      }
 
-            const handleAttemptError = (err: any) => {
-              if (settled) return;
-              if (isQuotaError(err) || isModelUnavailableError(err) || isTransientGeminiError(err)) {
-                finishReject(err);
-                return;
-              }
-              errors.push(err);
-              pendingCount -= 1;
-              if (pendingCount <= 0) {
-                finishReject(errors[errors.length - 1]);
-              }
-            };
-
-            overallTimer = setTimeout(() => {
-              finishReject(new Error(`ETIMEDOUT: ${attempt.model} exceeded ${timeoutMs}ms`));
-            }, timeoutMs);
-
-            invokeOnce(attempt, 'primary').then(finishResolve, handleAttemptError);
-
-            hedgeTimer = setTimeout(() => {
-              if (settled) return;
-              pendingCount += 1;
-              console.info(`[Gemini] ${attempt.model} pending after ${hedgeDelayMs}ms; firing parallel hedge.`);
-              invokeOnce(attempt, 'hedge').then(finishResolve, handleAttemptError);
-            }, hedgeDelayMs);
-          });
-          return result;
-        }
-
-        const callPromise = invokeOnce(attempt, retry === 0 ? 'primary' : `retry-${retry + 1}`);
-        const timeoutPromise = new Promise<never>((_, reject) => {
-          overallTimer = setTimeout(
-            () => reject(new Error(`ETIMEDOUT: ${attempt.model} exceeded ${timeoutMs}ms`)),
-            timeoutMs
-          );
-        });
-        const result = await Promise.race([callPromise, timeoutPromise]);
-        if (overallTimer) clearTimeout(overallTimer);
-        return result;
-      } catch (err: any) {
-        if (overallTimer) clearTimeout(overallTimer);
-        if (hedgeTimer) clearTimeout(hedgeTimer);
-        lastError = err;
-
-        if (isQuotaError(err)) {
-          const cooldownMs = Math.min(Math.max(parseRetryDelayMs(err), 60_000), 60 * 60 * 1000);
-          setModelCooldown(attempt.model, cooldownMs, 'quota');
-          console.info(
-            `[Gemini] ${attempt.model} quota exhausted, cooling down for ${Math.round(cooldownMs / 1000)}s and switching model.`
-          );
-          break;
-        }
-
-        if (isModelUnavailableError(err)) {
-          setModelCooldown(attempt.model, 24 * 60 * 60 * 1000, 'unavailable');
-          console.info(`[Gemini] ${attempt.model} unavailable, switching model.`);
-          break;
-        }
-
-        const msg = String(err?.message || err || '');
-        if (msg.includes('ETIMEDOUT')) {
-          console.info(`[Gemini] ${attempt.model} timed out after ${timeoutMs}ms${hasAnotherCandidate ? ', switching model.' : '.'}`);
-          break;
-        }
-
+      const msg = String(err?.message || err || '');
+      if (isTransientGeminiError(err) || msg.includes('ETIMEDOUT')) {
         if (isTransientGeminiError(err)) {
-          // Put busy model on a brief 45s transient cooldown so immediate fallback & next requests route to healthy model
-          setModelCooldown(attempt.model, 45_000, 'transient');
-          if (hasAnotherCandidate) {
-            if (!requeuedModels.has(attempt.model)) {
-              requeuedModels.add(attempt.model);
-              orderedAttempts.push(attempt);
-            }
-            console.info(`[Gemini] ${attempt.model} temporarily busy; failing over immediately to next model.`);
-            break;
-          }
-          if (retry < maxRetries - 1) {
-            const backoffMs = 650 * (retry + 1) + Math.floor(Math.random() * 250);
-            console.info(`[Gemini] ${attempt.model} busy; retrying in ${backoffMs}ms (attempt ${retry + 2}/${maxRetries}).`);
-            await sleepMs(backoffMs);
-            continue;
-          }
-          break;
+          setModelCooldown(attempt.model, 30_000, 'transient');
         }
-
+        if (!transientPoolModels.has(attempt.model)) {
+          transientPoolModels.add(attempt.model);
+          transientRetryPool.push(attempt);
+        }
         if (hasAnotherCandidate) {
-          console.info(`[Gemini] ${attempt.model} failed (${msg.slice(0, 80)}), switching model.`);
-          break;
+          console.info(`[Gemini] ${attempt.model} temporarily busy; failing over immediately to next model.`);
         }
+        continue;
+      }
+
+      if (hasAnotherCandidate) {
+        console.info(`[Gemini] ${attempt.model} failed (${msg.slice(0, 80)}), switching model.`);
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  // Phase 2: Exponential backoff with jitter across transient-failed candidates so demand spikes clear
+  const backoffDelaysMs = [850, 1750, 2900];
+  for (let round = 0; round < backoffDelaysMs.length && transientRetryPool.length > 0; round++) {
+    const waitMs = backoffDelaysMs[round] + Math.floor(Math.random() * 250);
+    const attempt = transientRetryPool[round % transientRetryPool.length];
+    console.info(
+      `[Gemini] All candidates experienced transient spike; retrying ${attempt.model} in ${waitMs}ms (backoff ${round + 1}/${backoffDelaysMs.length}).`
+    );
+    await sleepMs(waitMs);
+    try {
+      return await runCandidateWithOptionalHedge(attempt, null, `backoff-${round + 1}`, false);
+    } catch (err: any) {
+      lastError = err;
+      if (isQuotaError(err)) {
+        const cooldownMs = Math.min(Math.max(parseRetryDelayMs(err), 60_000), 60 * 60 * 1000);
+        setModelCooldown(attempt.model, cooldownMs, 'quota');
+        const idx = transientRetryPool.indexOf(attempt);
+        if (idx >= 0) transientRetryPool.splice(idx, 1);
+      } else if (isModelUnavailableError(err)) {
+        setModelCooldown(attempt.model, 24 * 60 * 60 * 1000, 'unavailable');
+        const idx = transientRetryPool.indexOf(attempt);
+        if (idx >= 0) transientRetryPool.splice(idx, 1);
+      } else if (!isTransientGeminiError(err) && !String(err?.message || '').includes('ETIMEDOUT')) {
         break;
       }
     }
   }
+
   throw lastError;
 }
 
@@ -490,6 +557,19 @@ const LIVE_JARVIS_TOOLS: any[] = [
     },
   },
   {
+    name: 'create_blueprint',
+    description: 'Erstellt ein detailliertes technisches Bauplan-Bild mit Bemaßungen, Explosionszeichnung, Teileliste und Schritt-für-Schritt-Bauanleitung zu jedem gewünschten Objekt oder Projekt.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        prompt: { type: Type.STRING, description: 'Präzise Beschreibung, worüber der Bauplan erstellt werden soll oder was angepasst werden soll' },
+        title: { type: Type.STRING, description: 'Kurzer deutscher Titel des Bauplans' },
+        isUpdate: { type: Type.BOOLEAN, description: 'true bei Verfeinerung eines bestehenden Bauplans' },
+      },
+      required: ['prompt'],
+    },
+  },
+  {
     name: 'set_personality',
     description: 'Passt Humor (0-100), Sarkasmus (0-100), Antwortlänge (kurz/ausgewogen/ausfuehrlich) oder Anrede (du/sie) dauerhaft an.',
     parameters: {
@@ -573,13 +653,103 @@ const LIVE_JARVIS_TOOLS: any[] = [
   },
   {
     name: 'toggle_camera',
-    description: 'Aktiviert oder deaktiviert die Kamera als stille Verständnishilfe bei unklaren oder visuellen Anfragen.',
+    description: 'Aktiviert oder deaktiviert die Live-Kamera für volle visuelle Sicht (z. B. wenn der Nutzer fragt, was die Kamera sieht).',
     parameters: {
       type: Type.OBJECT,
       properties: {
         enabled: { type: Type.BOOLEAN, description: 'true zum Einschalten, false zum Ausschalten' },
       },
       required: ['enabled'],
+    },
+  },
+  {
+    name: 'toggle_screen_share',
+    description: 'Startet oder beendet die Bildschirmfreigabe, damit J.A.R.V.I.S. auf den Bildschirm des Nutzers zugreifen und sehen kann, was darauf passiert.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        enabled: { type: Type.BOOLEAN, description: 'true zum Starten der Bildschirmfreigabe, false zum Beenden' },
+      },
+      required: ['enabled'],
+    },
+  },
+  {
+    name: 'create_event',
+    description: 'Trägt einen neuen Termin in den Google Kalender ein. Wandle relative Datums- und Zeitangaben wie "heute", "morgen", "übermorgen" anhand der aktuellen Berliner Zeit in exakte ISO-8601-Strings (YYYY-MM-DDTHH:mm:ss) um.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        summary: { type: Type.STRING, description: 'Titel bzw. Thema des Termins' },
+        startDateTime: { type: Type.STRING, description: 'Startzeitpunkt als ISO-8601 String in lokaler Berliner Zeit (z. B. 2026-12-11T15:00:00)' },
+        endDateTime: { type: Type.STRING, description: 'Endzeitpunkt als ISO-8601 String in lokaler Berliner Zeit (z. B. 2026-12-11T16:00:00)' },
+        description: { type: Type.STRING, description: 'Optionale Notizen oder Beschreibung zum Termin' },
+        location: { type: Type.STRING, description: 'Optionaler Ort oder Meeting-Link' },
+      },
+      required: ['summary', 'startDateTime'],
+    },
+  },
+  {
+    name: 'kunden_anfrage',
+    description: 'Beantwortet eine eingehende Kundenanfrage (Preis, Verfügbarkeit, Zusammenarbeit) als Entwurf anhand von USER.md und Kalender — niemals selbst senden.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        inquiryText: { type: Type.STRING, description: 'Der vollständige Text der Kundenanfrage' },
+        senderName: { type: Type.STRING, description: 'Name des Kunden falls bekannt' },
+        senderEmail: { type: Type.STRING, description: 'E-Mail des Kunden falls bekannt' },
+      },
+      required: ['inquiryText'],
+    },
+  },
+];
+
+const LIVE_VOICE_CONVERSATION_TOOLS: any[] = [
+  ...LIVE_JARVIS_TOOLS,
+  {
+    name: 'check_emails',
+    description: 'Prüft und analysiert aktuelle E-Mails im Gmail-Posteingang direkt im Gespräch ohne Ansichtswechsel.',
+    parameters: { type: Type.OBJECT, properties: {} },
+  },
+  {
+    name: 'check_calendar',
+    description: 'Prüft bevorstehende Termine im Google Kalender direkt im Gespräch ohne Ansichtswechsel.',
+    parameters: { type: Type.OBJECT, properties: {} },
+  },
+  {
+    name: 'check_chat',
+    description: 'Prüft Google Chat Bereiche direkt im Gespräch ohne Ansichtswechsel.',
+    parameters: { type: Type.OBJECT, properties: {} },
+  },
+  {
+    name: 'plan_day',
+    description: 'Erstellt einen strukturierten Tagesplan aus Kalender, Aufgaben und E-Mails.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        prompt: { type: Type.STRING, description: 'Wunsch oder Fokus für den Tagesplan' },
+      },
+    },
+  },
+  {
+    name: 'create_task',
+    description: 'Erstellt eine neue Aufgabe in Google Tasks.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        taskTitle: { type: Type.STRING, description: 'Titel der Aufgabe' },
+      },
+      required: ['taskTitle'],
+    },
+  },
+  {
+    name: 'search_live_web',
+    description: 'Sucht aktuelle Live-Informationen aus dem Web (Nachrichten, Wetter, Fakten, Kurse, Orte).',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        query: { type: Type.STRING, description: 'Präzise Suchanfrage auf Deutsch oder Englisch' },
+      },
+      required: ['query'],
     },
   },
 ];
@@ -705,10 +875,11 @@ async function askJarvisViaLiveApi(params: {
   timeoutMs?: number;
   enableTools?: boolean;
   imageBase64?: string;
+  screenImageBase64?: string;
   onTextDelta?: (delta: string) => void;
 }): Promise<{ text: string; audioBase64: string | null; suggestedActions: any[] } | null> {
   if (Date.now() < liveChatCooldownUntil.value) return null;
-  const { prompt, systemInstruction, voiceName, timeoutMs = 9500, enableTools = false, imageBase64, onTextDelta } = params;
+  const { prompt, systemInstruction, voiceName, timeoutMs = 9500, enableTools = false, imageBase64, screenImageBase64, onTextDelta } = params;
   const t0 = Date.now();
   let session: any = null;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -837,15 +1008,22 @@ async function askJarvisViaLiveApi(params: {
               return;
             }
             session = liveSession;
-            if (imageBase64) {
+            if (imageBase64 || screenImageBase64) {
+              const contentParts: any[] = [];
+              if (screenImageBase64) {
+                contentParts.push({ text: '[Bildschirmaufnahme:]' });
+                contentParts.push({ inlineData: { mimeType: 'image/jpeg', data: screenImageBase64 } });
+              }
+              if (imageBase64) {
+                contentParts.push({ text: '[Kamerabild:]' });
+                contentParts.push({ inlineData: { mimeType: 'image/jpeg', data: imageBase64 } });
+              }
+              contentParts.push({ text: prompt });
               liveSession.sendClientContent({
                 turns: [
                   {
                     role: 'user',
-                    parts: [
-                      { inlineData: { mimeType: 'image/jpeg', data: imageBase64 } },
-                      { text: prompt },
-                    ],
+                    parts: contentParts,
                   },
                 ],
                 turnComplete: true,
@@ -867,6 +1045,612 @@ async function askJarvisViaLiveApi(params: {
   }
 }
 
+const googleSearchCooldownUntil = { value: 0 };
+
+function stripSearchCitationNoise(raw: string): string {
+  return String(raw || '')
+    .replace(/\s*\[\d+(?:\s*,\s*\d+)*\]/g, '')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/__([^_]+)__/g, '$1')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/^#{1,6}\s+/gm, '')
+    .replace(/https?:\/\/\S+/g, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+function decodeHtmlAndXmlEntities(raw: string): string {
+  return String(raw || '')
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&#(\d+);/g, (_m, dec) => String.fromCharCode(Number(dec)))
+    .replace(/&#x([0-9a-f]+);/gi, (_m, hex) => String.fromCharCode(parseInt(hex, 16)))
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+function normalizeSpokenSearchTypos(raw: string): string {
+  return String(raw || '')
+    .replace(/\bballon\s*(?:dir|dor|d'or|d\s+or|tour|door)\b/gi, "Ballon d'Or")
+    .replace(/\bgoldener?\s+ball\b/gi, "Ballon d'Or")
+    .replace(/\btschempions\s*lieg\b/gi, 'Champions League')
+    .replace(/\bchampions\s*lieg\b/gi, 'Champions League')
+    .replace(/\bbit\s*coin\b/gi, 'Bitcoin')
+    .replace(/\bethereum\b/gi, 'Ethereum')
+    .trim();
+}
+
+function needsLiveWebSearch(
+  message: string,
+  compactHistory: Array<{ role: string; text: string }>,
+  activeWebsiteContext: any
+): boolean {
+  const text = String(message || '').trim();
+  const lower = text.toLowerCase();
+  if (!text || /^\[SYSTEM_EVENT/i.test(text)) return false;
+
+  // Exclude local time/date without city/foreign location (already in system prompt)
+  if (/^(?:wie\s+spät\s+ist\s+es(?:\s+gerade|\s+jetzt)?|welche\s+uhrzeit(?:\s+haben\s+wir)?|welches\s+datum\s+ist\s+heute|welcher\s+tag\s+ist\s+heute)\b[!?.]*$/i.test(lower)) {
+    return false;
+  }
+
+  // Exclude local workspace, device, camera, skill, and app commands
+  const isLocalAppOrWorkspaceCommand =
+    /\b(?:e-?mails?|posteingang|inbox|kalender|termin(?:e)?|aufgabe(?:n)?|tasks?|akku|batterie|handy|smartphone|android|energiespar|timer|wecker|countdown|musik|song|lied|youtube|website|webseite|web-?seite|homepage|landingpage|web-?app|baupl[aä]n(?:e|en)?|konstruktionsplan|explosionszeichnung|schaltplan|grundriss|bauanleitung|kamera|kemera|webcam|bildschirm|screen-?share|bildschirmfreigabe|desktop|monitor|chat\s*löschen|verlauf\s*löschen|tonfall|humor|sarkasm|merk\s*dir|merke\s*dir|erinnere\s*dich|duze|sieze|tagesplan|tagesablauf|tagesbriefing|briefing|recherche|website\s*studio|kundenanfrage|kunden-anfrage|user\.md|google\s*chat|angebot\s+anfrag|verfügbarkeit|zusammenarbeit)\b/i.test(
+      lower
+    ) ||
+    Boolean(
+      activeWebsiteContext &&
+        /\b(?:größer|grösser|umfangreicher|futuristischer|schlichter|farbe|layout|button|abschnitt|bereich|mb|kb)\b/i.test(
+          lower
+        )
+    );
+  if (isLocalAppOrWorkspaceCommand) return false;
+
+  // Exclude pure greetings / smalltalk / conversational acknowledgements / Jarvis assistant checks
+  const isPureSmalltalk =
+    /^(?:hallo|hi|hey|servus|moin|guten\s+(?:morgen|tag|abend)|gute\s+nacht|danke(?:\s+dir|\s+schön)?|bitte|ok(?:ay)?|alles\s+klar|super|perfekt|ja|nein|stopp?|tschüss|ciao)\b/i.test(
+      lower
+    ) && !/\b(?:wetter|news|nachrichten|kurs|preis|gewinner|ergebnis|suche|recherchier)\b/i.test(lower) ||
+    /^(?:wie\s+geht(?:'s|\s+es\s+dir)|wer\s+bist\s+du|was\s+kannst\s+du|bist\s+du\s+(?:da|bereit|wach)|hörst\s+du\s+mich)\b/i.test(
+      lower
+    );
+  if (isPureSmalltalk) return false;
+
+  // Exclude pure visual camera & screen prompts
+  const isPureVisualPrompt =
+    /(?:was\s+siehst\s+du|siehst\s+du\s+(?:was|etwas|mich|das|meinen\s+bildschirm|aus\s+der\s+kamera)|was\s+halte\s+ich|wie\s+sehe\s+ich\s+aus|(?:in|vor|aus|auf|durch)\s+(?:der|die)\s+(?:kamera|kemera|webcam)|auf\s+(?:meinem|dem)\s+(?:bildschirm|screen|desktop|monitor)|was\s+ist\s+das\s+hier|was\s+steht\s+(?:da|hier)|schau\s+mal|guck\s+mal)/i.test(
+      lower
+    );
+  if (isPureVisualPrompt) return false;
+
+  // Explicit web/live-data/factual cues
+  const hasExplicitLiveOrFactualCue =
+    /\b(?:suche|such\s+mal|google|recherchier|nachschau|schau\s+nach|finde(?:\s+mir)?|zeig(?:\s+mir)?|internet|online|web|aktuell|aktuelle|aktuellen|aktueller|aktuelles|heute|gestern|morgen|gerade|live|neueste|letzte|letzten|dieses\s+jahr|letztes\s+jahr|preis|kosten|kostet|kurs|aktie|bitcoin|btc|eth|ethereum|solana|crypto|krypto|dax|euro|dollar|wechselkurs|wetter|temperatur|regen|regnet|vorhersage|nachrichten|news|ergebnis|ergebnisse|tabelle|spielstand|gewonnen|gewinner|sieger|meister|weltmeister|europameister|pokal|bundesliga|champions\s+league|premier\s+league|ballon|oscar|grammy|nobelpreis|formel\s*1|olympia|wm|em|wahl|bundeskanzler|kanzler|präsident|papst|ceo|chef|trainer|transfer|release|erschienen|öffnungszeiten|adresse|telefonnummer|standort|entfernung|fahrplan)\b/i.test(
+      lower
+    ) ||
+    /^(?:wer|was|wann|wo|wie\s+viel|wie\s+viele|wie\s+hoch|wie\s+spät|wie\s+groß|wie\s+alt|wie\s+weit|wie\s+lange|gibt\s+es|wurde\s+|war\s+)/i.test(
+      lower
+    );
+
+  if (hasExplicitLiveOrFactualCue) return true;
+
+  // Short factual follow-up if there is conversation history
+  if (compactHistory.length > 0 && text.split(/\s+/).length <= 8) {
+    return /\b(?:zweiter|dritter|platz|warum|wann|wo|welcher|welche|und\s+wer|und\s+was|und\s+wann|genauer|mehr\s+dazu|nochmal)\b/i.test(
+      lower
+    );
+  }
+
+  return false;
+}
+
+type LiveQueryPlan = {
+  searchQueries: string[];
+  wikiQueries: string[];
+  domain: 'sports_award' | 'news' | 'weather' | 'crypto' | 'fx' | 'fact' | 'general';
+  weatherCity?: string;
+  cryptoIds?: string[];
+};
+
+const CRYPTO_NAME_TO_ID: Array<[RegExp, string]> = [
+  [/\b(?:bitcoin|btc)\b/i, 'bitcoin'],
+  [/\b(?:ethereum|eth)\b/i, 'ethereum'],
+  [/\b(?:solana|sol)\b/i, 'solana'],
+  [/\b(?:ripple|xrp)\b/i, 'ripple'],
+  [/\b(?:cardano|ada)\b/i, 'cardano'],
+  [/\b(?:dogecoin|doge)\b/i, 'dogecoin'],
+  [/\b(?:litecoin|ltc)\b/i, 'litecoin'],
+];
+
+function buildDeterministicQueryPlan(message: string, currentYear: number): LiveQueryPlan {
+  const cleaned = normalizeSpokenSearchTypos(message);
+  const lower = cleaned.toLowerCase();
+  const stripped = cleaned
+    .replace(/[?!.]+/g, ' ')
+    .replace(/\b(?:wer\s+hat(?:\s+den|\s+die|\s+das)?|wer\s+ist(?:\s+aktuell|\s+der|\s+die)?|was\s+ist|wie\s+steht|wie\s+ist|wie\s+hoch\s+ist|kannst\s+du\s+mir\s+sagen|sag\s+mir|bitte|aktuell|gerade|heute|gewonnen)\b/gi, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+
+  const cryptoIds = CRYPTO_NAME_TO_ID.filter(([re]) => re.test(lower)).map(([, id]) => id);
+  const isWeather = /\b(?:wetter|temperatur|regen|regnet|schnee|sonne|wind|grad|vorhersage|kalt|warm)\b/i.test(lower);
+  const isFx = /\b(?:wechselkurs|euro\s+in\s+dollar|dollar\s+in\s+euro|eur\s+usd|usd\s+eur|chf|gbp|pfund|franken|yen)\b/i.test(lower);
+
+  let weatherCity: string | undefined;
+  if (isWeather) {
+    const cityMatch = cleaned.match(/\bin\s+([A-ZÄÖÜa-zäöüß][A-ZÄÖÜa-zäöüß\-\s]{1,28}?)(?:\s+(?:heute|morgen|gerade|aktuell)|[?!.]|$)/i);
+    weatherCity = cityMatch ? cityMatch[1].trim() : 'Berlin';
+  }
+
+  const domain: LiveQueryPlan['domain'] = isWeather
+    ? 'weather'
+    : cryptoIds.length > 0
+      ? 'crypto'
+      : isFx
+        ? 'fx'
+        : /\b(?:ballon|gewonnen|gewinner|sieger|meister|bundesliga|champions|formel|oscar|nobelpreis|wm|em|tabelle|spiel)\b/i.test(lower)
+          ? 'sports_award'
+          : /\b(?:nachrichten|news|politik|kanzler|präsident|papst|wahl|ceo)\b/i.test(lower)
+            ? 'news'
+            : 'fact';
+
+  const baseTopic = stripped || cleaned;
+  const searchQueries = Array.from(
+    new Set([`${baseTopic} ${currentYear}`.trim(), baseTopic].filter(Boolean))
+  ).slice(0, 2);
+
+  return {
+    searchQueries,
+    wikiQueries: baseTopic ? [baseTopic] : [],
+    domain,
+    ...(weatherCity ? { weatherCity } : {}),
+    ...(cryptoIds.length ? { cryptoIds } : {}),
+  };
+}
+
+async function planLiveSearchQueries(
+  message: string,
+  compactHistory: Array<{ role: string; text: string }>,
+  berlinTimeStr: string,
+  currentYear: number
+): Promise<LiveQueryPlan> {
+  const deterministic = buildDeterministicQueryPlan(message, currentYear);
+  const normalizedMsg = normalizeSpokenSearchTypos(message);
+  if (
+    compactHistory.length === 0 &&
+    (deterministic.domain === 'weather' || deterministic.domain === 'crypto' || deterministic.domain === 'fx')
+  ) {
+    return deterministic;
+  }
+  try {
+    const historySnippet = compactHistory.length
+      ? compactHistory
+          .slice(-4)
+          .map((h) => `${h.role === 'user' ? 'Nutzer' : 'Jarvis'}: ${h.text.slice(0, 200)}`)
+          .join('\n')
+      : '';
+    const plannerPrompt = `Heute ist ${berlinTimeStr} (aktuelles Jahr: ${currentYear}).
+Wandle die gesprochene Nutzeranfrage in präzise Web-Suchanfragen um. Korrigiere STT-Hörfehler (z. B. "ballon dir" -> "Ballon d'Or", "tschempions lieg" -> "Champions League") und löse kurze Rückfragen anhand des Verlaufs auf.
+${historySnippet ? `Verlauf:\n${historySnippet}\n` : ''}Anfrage: "${normalizedMsg}"`;
+
+    const plannerSchema = {
+      type: Type.OBJECT,
+      properties: {
+        searchQueries: {
+          type: Type.ARRAY,
+          items: { type: Type.STRING },
+          description: '2-3 kurze Suchbegriffe (1x Deutsch inkl. Jahr falls aktuell, 1x Englisch für globale Themen)',
+        },
+        wikiQueries: {
+          type: Type.ARRAY,
+          items: { type: Type.STRING },
+          description: '1-2 präzise Wikipedia-Artikeltitel oder Suchbegriffe ohne Jahreszahl',
+        },
+        domain: {
+          type: Type.STRING,
+          description: 'Eines von: sports_award, news, weather, crypto, fx, fact, general',
+        },
+        weatherCity: {
+          type: Type.STRING,
+          description: 'Nur wenn domain=weather: Stadtname (Standard Berlin)',
+        },
+        cryptoIds: {
+          type: Type.ARRAY,
+          items: { type: Type.STRING },
+          description: 'Nur wenn domain=crypto: CoinGecko-IDs wie bitcoin, ethereum, solana',
+        },
+      },
+      required: ['searchQueries', 'wikiQueries', 'domain'],
+    };
+
+    const response = await generateWithModelFallback(
+      [
+        {
+          model: 'gemini-3.1-flash-lite',
+          config: {
+            responseMimeType: 'application/json',
+            responseSchema: plannerSchema,
+            thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+          },
+        },
+        {
+          model: 'gemini-4-hydrogen',
+          config: {
+            responseMimeType: 'application/json',
+            responseSchema: plannerSchema,
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          },
+        },
+      ],
+      [{ role: 'user', parts: [{ text: plannerPrompt }] }],
+      3200,
+      false
+    );
+
+    const parsed = safeParseJson<Partial<LiveQueryPlan>>(response.text, {});
+    const searchQueries = Array.isArray(parsed.searchQueries)
+      ? parsed.searchQueries.map((s) => String(s || '').trim()).filter(Boolean).slice(0, 3)
+      : deterministic.searchQueries;
+    const wikiQueries = Array.isArray(parsed.wikiQueries)
+      ? parsed.wikiQueries.map((s) => String(s || '').trim()).filter(Boolean).slice(0, 2)
+      : deterministic.wikiQueries;
+    const domain =
+      parsed.domain &&
+      ['sports_award', 'news', 'weather', 'crypto', 'fx', 'fact', 'general'].includes(parsed.domain)
+        ? parsed.domain
+        : deterministic.domain;
+    const weatherCity =
+      typeof parsed.weatherCity === 'string' && parsed.weatherCity.trim()
+        ? parsed.weatherCity.trim()
+        : deterministic.weatherCity;
+    const cryptoIds =
+      Array.isArray(parsed.cryptoIds) && parsed.cryptoIds.length > 0
+        ? parsed.cryptoIds.map((c) => String(c || '').toLowerCase().trim()).filter(Boolean)
+        : deterministic.cryptoIds;
+
+    return {
+      searchQueries: searchQueries.length > 0 ? searchQueries : deterministic.searchQueries,
+      wikiQueries: wikiQueries.length > 0 ? wikiQueries : deterministic.wikiQueries,
+      domain,
+      ...(weatherCity ? { weatherCity } : {}),
+      ...(cryptoIds?.length ? { cryptoIds } : {}),
+    };
+  } catch {
+    return deterministic;
+  }
+}
+
+type LiveEvidenceItem = {
+  provider: string;
+  title: string;
+  url: string;
+  publishedAt?: string;
+  snippet: string;
+};
+
+async function fetchGoogleNewsRss(query: string, lang: 'de' | 'en'): Promise<LiveEvidenceItem[]> {
+  const localeParams = lang === 'de' ? 'hl=de&gl=DE&ceid=DE:de' : 'hl=en-US&gl=US&ceid=US:en';
+  const rssUrl = `https://news.google.com/rss/search?q=${encodeURIComponent(query)}&${localeParams}`;
+  const res = await fetch(rssUrl, {
+    headers: { 'User-Agent': 'JarvisPersonalAI/1.0' },
+    signal: AbortSignal.timeout(4500),
+  });
+  if (!res.ok) return [];
+  const xml = await res.text();
+  const items: LiveEvidenceItem[] = [];
+  const itemMatches = xml.match(/<item>[\s\S]*?<\/item>/g) || [];
+  for (const block of itemMatches.slice(0, 6)) {
+    const titleRaw = block.match(/<title>([\s\S]*?)<\/title>/)?.[1] || '';
+    const linkRaw = block.match(/<link>([\s\S]*?)<\/link>/)?.[1] || '';
+    const pubDateRaw = block.match(/<pubDate>([\s\S]*?)<\/pubDate>/)?.[1] || '';
+    const descRaw = block.match(/<description>([\s\S]*?)<\/description>/)?.[1] || '';
+    const sourceRaw = block.match(/<source[^>]*>([\s\S]*?)<\/source>/)?.[1] || '';
+    const title = decodeHtmlAndXmlEntities(titleRaw);
+    const desc = decodeHtmlAndXmlEntities(descRaw);
+    const source = decodeHtmlAndXmlEntities(sourceRaw);
+    const url = decodeHtmlAndXmlEntities(linkRaw) || rssUrl;
+    if (!title) continue;
+    items.push({
+      provider: source ? `Google News (${source})` : `Google News (${lang.toUpperCase()})`,
+      title,
+      url,
+      publishedAt: decodeHtmlAndXmlEntities(pubDateRaw),
+      snippet: desc && desc !== title ? `${title}. ${desc}` : title,
+    });
+  }
+  return items;
+}
+
+async function fetchWikipediaLive(query: string, lang: 'de' | 'en', currentYear: number): Promise<LiveEvidenceItem[]> {
+  const host = lang === 'de' ? 'de.wikipedia.org' : 'en.wikipedia.org';
+  const searchUrl = `https://${host}/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(
+    query
+  )}&srlimit=2&format=json&origin=*`;
+  const searchRes = await fetch(searchUrl, {
+    headers: { 'User-Agent': 'JarvisPersonalAI/1.0 (https://jarvis.local)' },
+    signal: AbortSignal.timeout(4000),
+  });
+  if (!searchRes.ok) return [];
+  const searchJson: any = await searchRes.json();
+  const hits: any[] = searchJson?.query?.search || [];
+  if (!hits.length) return [];
+
+  const topHit = hits[0];
+  const pageId = topHit.pageid;
+  const pageTitle = String(topHit.title || query);
+  const pageUrl = `https://${host}/wiki/${encodeURIComponent(pageTitle.replace(/ /g, '_'))}`;
+
+  const [extractRes, sectionsRes] = await Promise.allSettled([
+    fetch(
+      `https://${host}/w/api.php?action=query&prop=extracts&explaintext=1&exchars=3200&pageids=${pageId}&format=json&origin=*`,
+      { headers: { 'User-Agent': 'JarvisPersonalAI/1.0' }, signal: AbortSignal.timeout(3500) }
+    ),
+    fetch(
+      `https://${host}/w/api.php?action=parse&pageid=${pageId}&prop=sections&format=json&origin=*`,
+      { headers: { 'User-Agent': 'JarvisPersonalAI/1.0' }, signal: AbortSignal.timeout(3500) }
+    ),
+  ]);
+
+  let combinedText = '';
+  if (extractRes.status === 'fulfilled' && extractRes.value.ok) {
+    const extractJson: any = await extractRes.value.json();
+    const rawExtract = extractJson?.query?.pages?.[String(pageId)]?.extract || '';
+    if (rawExtract) combinedText += rawExtract.slice(0, 950);
+  }
+
+  // If the article has a recent-year or winners/results section (e.g. Ballon d'Or 2026 / Preisträger / Winners), fetch that section
+  if (sectionsRes.status === 'fulfilled' && sectionsRes.value.ok) {
+    try {
+      const secJson: any = await sectionsRes.value.json();
+      const sections: any[] = secJson?.parse?.sections || [];
+      const targetSec =
+        sections.find((s) => new RegExp(`\\b(?:${currentYear}|${currentYear - 1})\\b`, 'i').test(String(s.line || ''))) ||
+        sections.find((s) =>
+          /\b(?:preisträger|gewinner|sieger|winners|men|männer|results|ergebnisse|rangliste)\b/i.test(
+            String(s.line || '')
+          )
+        );
+      if (targetSec?.index) {
+        const secDetailRes = await fetch(
+          `https://${host}/w/api.php?action=parse&pageid=${pageId}&section=${encodeURIComponent(
+            String(targetSec.index)
+          )}&prop=text&disableeditsection=1&format=json&origin=*`,
+          { headers: { 'User-Agent': 'JarvisPersonalAI/1.0' }, signal: AbortSignal.timeout(3000) }
+        );
+        if (secDetailRes.ok) {
+          const secDetailJson: any = await secDetailRes.json();
+          const secHtml = secDetailJson?.parse?.text?.['*'] || '';
+          const secPlain = decodeHtmlAndXmlEntities(secHtml);
+          if (secPlain) {
+            // Grab end or full if table (recent years often appear near the end of chronological Wikipedia tables!)
+            const excerpt = secPlain.length > 1000 ? `... ${secPlain.slice(-1000)}` : secPlain;
+            combinedText += `\n[Abschnitt "${decodeHtmlAndXmlEntities(String(targetSec.line || ''))}"]: ${excerpt}`;
+          }
+        }
+      }
+    } catch {
+      // ignore section parse error
+    }
+  }
+
+  if (!combinedText.trim()) {
+    const fallbackSnippet = decodeHtmlAndXmlEntities(String(topHit.snippet || ''));
+    if (!fallbackSnippet) return [];
+    combinedText = fallbackSnippet;
+  }
+
+  return [
+    {
+      provider: `Wikipedia (${lang.toUpperCase()})`,
+      title: `${pageTitle} – Wikipedia`,
+      url: pageUrl,
+      snippet: combinedText.slice(0, 1800),
+    },
+  ];
+}
+
+function wmoCodeToGerman(code: number): string {
+  if (code === 0) return 'klarer Himmel';
+  if (code === 1) return 'überwiegend klar';
+  if (code === 2) return 'teilweise bewölkt';
+  if (code === 3) return 'bedeckt';
+  if (code === 45 || code === 48) return 'Nebel';
+  if (code >= 51 && code <= 57) return 'Nieselregen';
+  if (code >= 61 && code <= 67) return 'Regen';
+  if (code >= 71 && code <= 77) return 'Schneefall';
+  if (code >= 80 && code <= 82) return 'Regenschauer';
+  if (code >= 85 && code <= 86) return 'Schneeschauer';
+  if (code >= 95) return 'Gewitter';
+  return 'wechselhaft';
+}
+
+async function fetchOpenMeteoWeather(city: string): Promise<LiveEvidenceItem[]> {
+  const geoUrl = `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(
+    city
+  )}&count=1&language=de&format=json`;
+  const geoRes = await fetch(geoUrl, { signal: AbortSignal.timeout(4000) });
+  if (!geoRes.ok) return [];
+  const geoJson: any = await geoRes.json();
+  const place = geoJson?.results?.[0];
+  if (!place) return [];
+
+  const forecastUrl = `https://api.open-meteo.com/v1/forecast?latitude=${place.latitude}&longitude=${place.longitude}&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m,precipitation&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max&timezone=Europe%2FBerlin&forecast_days=2`;
+  const fcRes = await fetch(forecastUrl, { signal: AbortSignal.timeout(4000) });
+  if (!fcRes.ok) return [];
+  const fcJson: any = await fcRes.json();
+  const cur = fcJson?.current;
+  const daily = fcJson?.daily;
+  if (!cur) return [];
+
+  const cond = wmoCodeToGerman(Number(cur.weather_code ?? 0));
+  const maxToday = daily?.temperature_2m_max?.[0];
+  const minToday = daily?.temperature_2m_min?.[0];
+  const rainProb = daily?.precipitation_probability_max?.[0];
+  const placeLabel = [place.name, place.admin1, place.country].filter(Boolean).join(', ');
+  const summary = `Aktuelles Live-Wetter für ${placeLabel} (Stand ${cur.time}): ${cur.temperature_2m}°C (gefühlt ${cur.apparent_temperature}°C), ${cond}, Luftfeuchtigkeit ${cur.relative_humidity_2m}%, Wind ${cur.wind_speed_10m} km/h, aktueller Niederschlag ${cur.precipitation} mm. Tageshöchstwert heute ${maxToday}°C, Tiefstwert ${minToday}°C, Regenwahrscheinlichkeit max. ${rainProb}%.`;
+
+  return [
+    {
+      provider: 'Open-Meteo Live-Wetter',
+      title: `Wetter ${place.name} – Open-Meteo`,
+      url: `https://open-meteo.com/`,
+      publishedAt: String(cur.time || ''),
+      snippet: summary,
+    },
+  ];
+}
+
+async function fetchCoinGeckoPrices(cryptoIds: string[]): Promise<LiveEvidenceItem[]> {
+  const ids = Array.from(new Set(cryptoIds)).slice(0, 5).join(',');
+  if (!ids) return [];
+  const url = `https://api.coingecko.com/api/v3/simple/price?ids=${encodeURIComponent(
+    ids
+  )}&vs_currencies=eur,usd&include_24hr_change=true`;
+  const res = await fetch(url, { signal: AbortSignal.timeout(4000) });
+  if (!res.ok) return [];
+  const data: any = await res.json();
+  const parts: string[] = [];
+  for (const id of Object.keys(data || {})) {
+    const row = data[id];
+    if (!row) continue;
+    const chg = typeof row.eur_24h_change === 'number' ? ` (24h: ${row.eur_24h_change.toFixed(2)}%)` : '';
+    parts.push(`${id}: ${Number(row.eur).toLocaleString('de-DE')} EUR / ${Number(row.usd).toLocaleString('en-US')} USD${chg}`);
+  }
+  if (!parts.length) return [];
+  return [
+    {
+      provider: 'CoinGecko Live-Kurse',
+      title: 'Aktuelle Krypto-Kurse – CoinGecko',
+      url: 'https://www.coingecko.com/',
+      publishedAt: new Date().toISOString(),
+      snippet: `Live-Kryptokurse: ${parts.join('; ')}`,
+    },
+  ];
+}
+
+async function fetchFrankfurterFx(): Promise<LiveEvidenceItem[]> {
+  const res = await fetch('https://api.frankfurter.app/latest?from=EUR&to=USD,CHF,GBP,JPY,CAD,AUD', {
+    signal: AbortSignal.timeout(4000),
+  });
+  if (!res.ok) return [];
+  const data: any = await res.json();
+  if (!data?.rates) return [];
+  const rateStr = Object.entries(data.rates)
+    .map(([k, v]) => `1 EUR = ${v} ${k}`)
+    .join(', ');
+  return [
+    {
+      provider: 'EZB / Frankfurter Live-Wechselkurse',
+      title: `Wechselkurse (Stand ${data.date})`,
+      url: 'https://www.frankfurter.app/',
+      publishedAt: String(data.date || ''),
+      snippet: `Aktuelle Referenz-Wechselkurse vom ${data.date}: ${rateStr}`,
+    },
+  ];
+}
+
+async function fetchDuckDuckGoInstant(query: string): Promise<LiveEvidenceItem[]> {
+  const url = `https://api.duckduckgo.com/?q=${encodeURIComponent(query)}&format=json&no_html=1&skip_disambig=1`;
+  const res = await fetch(url, { signal: AbortSignal.timeout(3000) });
+  if (!res.ok) return [];
+  const data: any = await res.json();
+  const snippet = String(data?.Answer || data?.AbstractText || '').trim();
+  if (!snippet) return [];
+  return [
+    {
+      provider: 'DuckDuckGo Instant Answer',
+      title: String(data?.Heading || query),
+      url: String(data?.AbstractURL || 'https://duckduckgo.com/'),
+      snippet,
+    },
+  ];
+}
+
+async function fetchLiveWebEvidence(params: {
+  message: string;
+  compactHistory: Array<{ role: string; text: string }>;
+  berlinTimeStr: string;
+}): Promise<{ plan: LiveQueryPlan; items: LiveEvidenceItem[] }> {
+  const currentYear = new Date().getFullYear();
+  const plan = await planLiveSearchQueries(
+    params.message,
+    params.compactHistory,
+    params.berlinTimeStr,
+    currentYear
+  );
+
+  const primaryQuery = plan.searchQueries[0] || normalizeSpokenSearchTypos(params.message);
+  const secondaryQuery = plan.searchQueries[1] || primaryQuery;
+  const wikiTopic = plan.wikiQueries[0] || primaryQuery.replace(/\b20\d{2}\b/g, '').trim();
+
+  const tasks: Array<Promise<LiveEvidenceItem[]>> = [];
+
+  if (plan.domain === 'weather') {
+    tasks.push(fetchOpenMeteoWeather(plan.weatherCity || 'Berlin'));
+  }
+  if (plan.domain === 'crypto' || (plan.cryptoIds && plan.cryptoIds.length > 0)) {
+    tasks.push(fetchCoinGeckoPrices(plan.cryptoIds?.length ? plan.cryptoIds : ['bitcoin']));
+  }
+  if (plan.domain === 'fx') {
+    tasks.push(fetchFrankfurterFx());
+  }
+
+  tasks.push(fetchGoogleNewsRss(primaryQuery, 'de'));
+  if (secondaryQuery !== primaryQuery) {
+    tasks.push(fetchGoogleNewsRss(secondaryQuery, 'en'));
+  }
+
+  if (wikiTopic && plan.domain !== 'weather' && plan.domain !== 'crypto' && plan.domain !== 'fx') {
+    tasks.push(fetchWikipediaLive(wikiTopic, 'de', currentYear));
+    tasks.push(fetchWikipediaLive(wikiTopic, 'en', currentYear));
+  }
+  if (plan.domain !== 'weather' && plan.domain !== 'crypto' && plan.domain !== 'fx') {
+    tasks.push(fetchDuckDuckGoInstant(wikiTopic || primaryQuery));
+  }
+
+  const settled = await Promise.allSettled(tasks);
+  const collected: LiveEvidenceItem[] = [];
+  const seenKey = new Set<string>();
+  for (const result of settled) {
+    if (result.status !== 'fulfilled' || !Array.isArray(result.value)) continue;
+    for (const item of result.value) {
+      const key = `${item.title.toLowerCase().slice(0, 70)}|${item.provider.toLowerCase()}`;
+      if (seenKey.has(key)) continue;
+      seenKey.add(key);
+      collected.push(item);
+    }
+  }
+
+  return { plan, items: collected };
+}
+
+function buildDirectLiveFallbackResponse(items: LiveEvidenceItem[]): string {
+  const top = items[0];
+  if (!top) return '';
+  if (
+    top.provider.includes('Open-Meteo') ||
+    top.provider.includes('CoinGecko') ||
+    top.provider.includes('Frankfurter')
+  ) {
+    return stripSearchCitationNoise(top.snippet);
+  }
+  const headlines = items
+    .filter((it) => !it.provider.startsWith('Wikipedia'))
+    .slice(0, 3)
+    .map((it) => it.title.replace(/\s+-\s+[^-]+$/, '').trim())
+    .filter(Boolean);
+  if (headlines.length > 0) {
+    return stripSearchCitationNoise(`Laut aktuellen Live-Meldungen: ${headlines.join('. ')}.`);
+  }
+  return stripSearchCitationNoise(top.snippet.slice(0, 320));
+}
+
 async function runJarvisTextChatFallback(params: {
   message: string;
   compactHistory: Array<{ role: string; text: string }>;
@@ -877,6 +1661,8 @@ async function runJarvisTextChatFallback(params: {
   personality: ServerPersonalityConfig;
   memories: string[];
   imageBase64?: string;
+  screenImageBase64?: string;
+  voiceName?: string;
 }) {
   const {
     message,
@@ -888,6 +1674,8 @@ async function runJarvisTextChatFallback(params: {
     personality,
     memories,
     imageBase64,
+    screenImageBase64,
+    voiceName = 'Charon',
   } = params;
 
   const basePersonalityPrompt = buildPersonalitySystemPrompt({
@@ -899,26 +1687,235 @@ async function runJarvisTextChatFallback(params: {
     berlinTimeStr,
   });
 
-  const visionNote = imageBase64
-    ? '\nKAMERAHILFE (NUR IM NOTFALL / BEI UNKLARHEIT): Im Anhang liegt ein aktuelles Kamerabild als stille Verständnishilfe. Wenn die Textanfrage allein eindeutig beantwortbar ist, ignoriere das Bild komplett und erwähne es nicht. Nutze das Bild NUR dann, wenn der Text allein unklar, unvollständig, deiktisch („das hier“, „was steht da“) oder ein Notfall/Problem ist, bei dem das Bild hilft, den Nutzer zu verstehen.'
+  // Live Web & Real-Time Data pipeline (Google Search Grounding + Live News/Wikipedia/Weather/Crypto/FX fallback)
+  if (needsLiveWebSearch(message, compactHistory, activeWebsiteContext)) {
+    const groundedSystemInstruction = `${basePersonalityPrompt}
+
+LIVE-DATEN & GOOGLE-SUCHE (AKTIV):
+- Du hast über das Google-Search-Tool Zugriff auf echte, aktuelle Live-Daten aus dem Web.
+- Nutze die Google-Suche bei jeder Fakten-, Ergebnis-, Gewinner-, Personen-, Nachrichten-, Kurs-, Wetter- oder Preisfrage IMMER aktiv, statt aus altem Trainingswissen zu raten.
+- Das heutige Datum in Deutschland ist: ${berlinTimeStr}. Achte genau auf das aktuellste Jahr und den neuesten Stand.
+- Die Eingabe stammt oft aus Spracherkennung und kann kleine Hörfehler enthalten (z. B. „ballon dir“ oder „ballon dor“ = „Ballon d'Or“). Korrigiere solche Begriffe gedanklich und suche nach dem gemeinten Thema.
+- Antworte direkt, natürlich und klar auf Deutsch — ohne Markdown, ohne Emojis, ohne URLs und ohne eckige Quellen-Klammern wie [1] im Text.`;
+
+    const groundedPrompt = compactHistory.length
+      ? `Bisheriger Gesprächsverlauf:\n${compactHistory
+          .map((h) => `${h.role === 'user' ? 'Nutzer' : 'Jarvis'}: ${h.text}`)
+          .join('\n')}\n\nAktuelle Frage: "${message}"`
+      : message;
+
+    const searchT0 = Date.now();
+    // 1) Try native Google Search Grounding across fallback models (isolated cooldown on quota/404)
+    if (Date.now() >= googleSearchCooldownUntil.value) {
+      try {
+        const searchResponse = await generateWithModelFallback(
+          [
+            {
+              model: 'gemini-4-hydrogen',
+              config: {
+                systemInstruction: groundedSystemInstruction,
+                tools: [{ googleSearch: {} }],
+                thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+              },
+            },
+            {
+              model: 'gemini-3.1-flash-lite',
+              config: {
+                systemInstruction: groundedSystemInstruction,
+                tools: [{ googleSearch: {} }],
+                thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+              },
+            },
+          ],
+          [{ role: 'user', parts: [{ text: groundedPrompt }] }],
+          7500,
+          true,
+          2800
+        );
+
+        const rawSearchText = stripSearchCitationNoise(searchResponse.text || '');
+        const groundingMetadata = searchResponse.candidates?.[0]?.groundingMetadata;
+        const rawChunks = groundingMetadata?.groundingChunks;
+        const sources = Array.isArray(rawChunks)
+          ? rawChunks
+              .map((c: any) => c?.web)
+              .filter((w: any) => w && typeof w.uri === 'string')
+              .map((w: any) => ({
+                title: String(w.title || w.uri).trim(),
+                uri: String(w.uri).trim(),
+              }))
+              .slice(0, 5)
+          : [];
+        const queries = Array.isArray(groundingMetadata?.webSearchQueries)
+          ? groundingMetadata.webSearchQueries
+          : [];
+        console.info(
+          `[Gemini Search] resolved in ${Date.now() - searchT0}ms queries=${JSON.stringify(queries)} sources=${sources.length} len=${rawSearchText.length}`
+        );
+
+        if (rawSearchText && sources.length > 0) {
+          return {
+            reply: rawSearchText,
+            speechText: rawSearchText,
+            sources,
+            newMemories: [] as any[],
+            suggestedActions: [] as any[],
+          };
+        }
+      } catch (searchErr: any) {
+        const errMsg = String(searchErr?.message || searchErr);
+        if (isQuotaError(searchErr) || isModelUnavailableError(searchErr)) {
+          googleSearchCooldownUntil.value = Date.now() + 10 * 60 * 1000;
+          console.info(
+            '[Gemini Search] native googleSearch quota/unavailable; cooling down 10m and using server-side live retrieval.'
+          );
+        } else if (isTransientGeminiError(searchErr) || errMsg.includes('ETIMEDOUT')) {
+          googleSearchCooldownUntil.value = Date.now() + 45 * 1000;
+          console.info('[Gemini Search] native search temporarily busy; switching to live retrieval.');
+        } else {
+          console.info('[Gemini Search] native search fallback to live retrieval.');
+        }
+      }
+    }
+
+    // 2) Server-side Live Web & API Retrieval Pipeline (Google News RSS DE+EN, Wikipedia API, Open-Meteo, CoinGecko, Frankfurter FX, DuckDuckGo)
+    let fetchedItems: LiveEvidenceItem[] = [];
+    try {
+      const liveT0 = Date.now();
+      const { plan, items } = await fetchLiveWebEvidence({
+        message,
+        compactHistory,
+        berlinTimeStr,
+      });
+      fetchedItems = items;
+
+      if (items.length > 0) {
+        const evidenceBlock = items
+          .slice(0, 8)
+          .map(
+            (item, idx) =>
+              `[${idx + 1}] Quelle: ${item.provider}${item.publishedAt ? ` | Stand: ${item.publishedAt}` : ''}\nTitel: ${item.title}\nInhalt: ${item.snippet.slice(0, 950)}`
+          )
+          .join('\n\n')
+          .slice(0, 5200);
+
+        const synthesisInstruction = `${basePersonalityPrompt}
+
+LIVE-RECHERCHE-AUSWERTUNG (STRENG VERBINDLICH):
+- Heute in Deutschland ist: ${berlinTimeStr}.
+- Stütze deine Antwort bei Fakten, Gewinnern, aktuellen Ämtern, Ergebnissen, Preisen, Kursen und Wetter AUSSCHLIESSLICH auf die unten gelieferten LIVE-RECHERCHE-ERGEBNISSE.
+- Wenn die Live-Ergebnisse neueres Wissen liefern als dein Trainingsstand (z. B. Ereignisse oder Gewinner aus 2025/2026), gelten IMMER die Live-Ergebnisse — widersprich ihnen niemals mit altem Trainingswissen.
+- Priorisiere stets die aktuellsten Einträge (neuestes Datum / aktuelles Jahr).
+- Wenn mehrere Quellen etwas nicht eindeutig klären, benenne ehrlich nur das, was gesichert in den Live-Daten steht, und erfinde niemals Namen oder Zahlen.
+- Korrigiere STT-Hörfehler der Nutzereingabe stillschweigend (z. B. "ballon dir" -> "Ballon d'Or").
+- Antworte natürlich, flüssig und direkt auf Deutsch gemäß deinem Tonfall — ohne Markdown, ohne Emojis, ohne URLs und ohne Quellen-Klammern wie [1] im Text.`;
+
+        const synthesisPrompt = `${
+          compactHistory.length
+            ? `Bisheriger Gesprächsverlauf:\n${compactHistory
+                .map((h) => `${h.role === 'user' ? 'Nutzer' : 'Jarvis'}: ${h.text}`)
+                .join('\n')}\n\n`
+            : ''
+        }Nutzerfrage: "${message}"
+Suchanfragen: ${JSON.stringify(plan.searchQueries)}
+
+=== LIVE-RECHERCHE-ERGEBNISSE (JETZT LIVE ABGERUFEN) ===
+${evidenceBlock}`;
+
+        const synthResponse = await generateWithModelFallback(
+          [
+            {
+              model: 'gemini-3.1-flash-lite',
+              config: {
+                systemInstruction: synthesisInstruction,
+                thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+              },
+            },
+            {
+              model: 'gemini-4-hydrogen',
+              config: {
+                systemInstruction: synthesisInstruction,
+                thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+              },
+            },
+          ],
+          [{ role: 'user', parts: [{ text: synthesisPrompt }] }],
+          18000,
+          true,
+          3500
+        );
+
+        const synthesizedText = stripSearchCitationNoise(synthResponse.text || '');
+        const sources = items.slice(0, 5).map((it) => ({
+          title: it.title,
+          uri: it.url,
+        }));
+        console.info(
+          `[Live Web Retrieval] domain=${plan.domain} queries=${JSON.stringify(plan.searchQueries)} evidence=${items.length} resolved in ${Date.now() - liveT0}ms`
+        );
+
+        if (synthesizedText) {
+          return {
+            reply: synthesizedText,
+            speechText: synthesizedText,
+            sources,
+            newMemories: [] as any[],
+            suggestedActions: [] as any[],
+          };
+        }
+      }
+    } catch (liveErr: any) {
+      if (fetchedItems.length > 0) {
+        const directAnswer = buildDirectLiveFallbackResponse(fetchedItems);
+        if (directAnswer) {
+          console.info('[Live Web Retrieval] Upstream synthesis busy; serving verified direct live evidence.');
+          return {
+            reply: directAnswer,
+            speechText: directAnswer,
+            sources: fetchedItems.slice(0, 5).map((it) => ({ title: it.title, uri: it.url })),
+            newMemories: [] as any[],
+            suggestedActions: [] as any[],
+          };
+        }
+      }
+      const liveReason = isTransientGeminiError(liveErr)
+        ? 'upstream busy'
+        : isQuotaError(liveErr)
+          ? 'quota cooldown'
+          : 'unavailable';
+      console.info(`[Live Web Retrieval] ${liveReason}; falling back to standard chat.`);
+    }
+  }
+
+  const visionSources: string[] = [];
+  if (imageBase64) visionSources.push('ein aktuelles Live-Kamerabild ([Kamerabild])');
+  if (screenImageBase64) visionSources.push('einen aktuellen Screenshot des geteilten Bildschirms ([Bildschirmaufnahme])');
+  const visionNote = visionSources.length
+    ? `\nVOLLSTÄNDIGE VISUELLE WAHRNEHMUNG (AKTIV): Im Anhang befindet sich ${visionSources.join(' sowie ')}. Du hast uneingeschränkte Sicht auf Kamera und Bildschirm! Wenn der Nutzer fragt „Was siehst du?“, „Was siehst du aus der Kamera?“, „Was ist auf meinem Bildschirm?“, „Was halte ich hoch?“ oder „Was steht da?“, beschreibe das jeweilige Bild präzise, detailliert und direkt ohne Ausflüchte. Nutze das Bild selbstverständlich auch bei unklaren oder deiktischen Anfragen („das hier“, „schau mal“).`
     : '';
 
   const systemInstruction = `${basePersonalityPrompt}${visionNote}
 
-SPRACHVERSTÄNDNIS (WICHTIG): Die Eingabe stammt meist direkt aus gesprochener Sprache und kann Umgangssprache, fehlende Satzzeichen oder leichte akustische Hörfehler enthalten (z.B. „kreisende“ vs „kreischende“, „Website“ vs „Webseite“, „Jarvis“ vs „Chavis“, „größer“ vs „großer“). Erschließe die gemeinte Absicht intelligent aus Wortlaut, Verlauf und aktiver Website, korrigiere gedanklich offensichtliche Verhörer und antworte direkt hilfreich statt kleinlich nachzufragen.
+SPRACHVERSTÄNDNIS (WICHTIG): Die Eingabe stammt meist direkt aus gesprochener Sprache und kann Umgangssprache, fehlende Satzzeichen oder leichte akustische Hörfehler enthalten (z.B. „kreisende“ vs „kreischende“, „Website“ vs „Webseite“, „Jarvis“ vs „Chavis“, „Kemera“ vs „Kamera“, „Biltschirm“ vs „Bildschirm“). Erschließe die gemeinte Absicht intelligent aus Wortlaut, Verlauf und aktiver Website, korrigiere gedanklich offensichtliche Verhörer und antworte direkt hilfreich statt kleinlich nachzufragen.
 
 AUSGABEFORMAT: Gib NUR ein valides JSON-Objekt ohne Markdown-Fences zurück:
 {"reply":"natürliche deutsche Antwort gemäß Tonfall/Länge ohne Markdown oder Emojis","speechText":"gleiche oder minimal gestraffte Sprechfassung ohne Ziffern-Formatierungssonderzeichen","suggestedActions":[{"type":"<EXAKTER_TOOL_NAME>","title":"Titel","description":"Kurzinfo","payload":{}}]}
 Bei "[SYSTEM_EVENT": Routine -> reply "[SILENCE]".
-WICHTIG für suggestedActions: Setze "type" IMMER auf den exakten Tool-Namen (z.B. "build_website"), NIEMALS auf das Wort "tool".
-Verfügbare Tools für suggestedActions: build_website{prompt,title,isUpdate}, plan_day{prompt}, set_personality{humor,sarcasm,responseLength,formality}, save_preference{preferenceText,category}, set_voice{voiceName,styleDescription}, set_timer{minutes,seconds,label}, enable_power_saver, launch_android_app{appName,packageName}, draft_email/send_email{to,subject,body}, create_event{summary,startDateTime,endDateTime}, create_task{taskTitle}, play_music{query,trackTitle}, toggle_camera{enabled}, open_music/open_emails/open_calendar/open_chat/open_tasks/open_learning/open_android/clear_chat.
+WICHTIG für suggestedActions: Setze "type" IMMER auf den exakten Tool-Namen (z.B. "create_event"), NIEMALS auf das Wort "tool".
+Verfügbare Tools für suggestedActions: build_website{prompt,title,isUpdate}, create_blueprint{prompt,title,isUpdate}, plan_day{prompt}, kunden_anfrage{inquiryText,senderName,senderEmail}, set_personality{humor,sarcasm,responseLength,formality}, save_preference{preferenceText,category}, set_voice{voiceName,styleDescription}, set_timer{minutes,seconds,label}, enable_power_saver, launch_android_app{appName,packageName}, draft_email/send_email{to,subject,body}, create_event{summary,startDateTime,endDateTime,description,location}, create_task{taskTitle}, check_emails, check_calendar, check_chat, play_music{query,trackTitle}, toggle_camera{enabled}, toggle_screen_share{enabled}, clear_chat.
+WICHTIG: Wechsle NIEMALS in separate App-Ansichten (keine E-Mail-, Kalender-, Aufgaben-, Musik-, Briefing-, Chat- oder Android-Seiten öffnen). Führe alle Analysen und Aktionen direkt im Gespräch über das Hologramm-Interface aus!
+Wenn der Nutzer einen Termin, eine Verabredung oder ein Meeting in den Kalender eintragen, anlegen, speichern oder buchen möchte (z.B. "trage morgen um 15 Uhr Zahnarzt ein", "Termin am Freitag um 10 Uhr"), füge zwingend {"type":"create_event","title":"Termin eintragen","description":"...","payload":{"summary":"...","startDateTime":"YYYY-MM-DDTHH:mm:ss","endDateTime":"YYYY-MM-DDTHH:mm:ss","description":"","location":""}} in suggestedActions hinzu! Berechne relative Daten ("heute", "morgen", "übermorgen", Wochentage) exakt anhand der aktuellen deutschen Zeit (${berlinTimeStr}). Falls keine Endzeit genannt wird, setze endDateTime auf +1 Stunde nach startDateTime.
+Wenn der Nutzer sagt, du sollst auf seinen Bildschirm zugreifen oder seinen Bildschirm teilen ("greif auf meinen Bildschirm zu", "Bildschirm teilen") und noch keine [Bildschirmaufnahme] anhängt, füge {"type":"toggle_screen_share","title":"Bildschirm teilen","description":"Aktiviert die Bildschirmfreigabe","payload":{"enabled":true}} in suggestedActions hinzu!
+Wenn der Nutzer sagt, du sollst auf die Kamera zugreifen ("mach die Kamera an", "schau durch die Kamera") und noch kein [Kamerabild] anhängt, füge {"type":"toggle_camera","title":"Kamera aktivieren","description":"Schaltet die Live-Kamera ein","payload":{"enabled":true}} in suggestedActions hinzu!
 Wenn der Nutzer eine Website, Webseite, Seite, Homepage, Landingpage oder Web-App erstellen, generieren oder ändern möchte, füge zwingend {"type":"build_website","title":"...","description":"...","payload":{"prompt":"...","title":"...","isUpdate":false}} in suggestedActions hinzu!
+Wenn der Nutzer ein Bauplan-Bild, einen Bauplan, Konstruktionsplan, Schaltplan, Grundriss, eine Explosionszeichnung oder eine visuelle Anleitung "wie man etwas baut/macht" wünscht, füge zwingend {"type":"create_blueprint","title":"...","description":"...","payload":{"prompt":"...","title":"...","isUpdate":false}} in suggestedActions hinzu!
 Wenn der Nutzer seinen Tag, Tagesplan, Tagesablauf oder Kalender für heute/morgen planen oder strukturieren möchte ("Plane meinen Tag", "er soll meinen Tag planen", "Tagesplan"), füge zwingend {"type":"plan_day","title":"Tagesplan erstellen","description":"Strukturiert deinen Tag mit Zeitblöcken","payload":{"prompt":"..."}} in suggestedActions hinzu!
+Wenn der Nutzer eine eingehende Kundenanfrage beantworten möchte (Nachricht fragt nach Preis, Verfügbarkeit, Angebot oder Zusammenarbeit), füge zwingend {"type":"kunden_anfrage","title":"Kundenanfrage als Entwurf beantworten","description":"Prüft USER.md & Kalender (sendet niemals selbst)","payload":{"inquiryText":"...","senderName":"","senderEmail":""}} in suggestedActions hinzu und nutze NIEMALS send_email!
 Wenn der Nutzer bittet, sich eine Vorliebe/Gewohnheit zu merken oder den Tonfall zu ändern, füge zwingend "save_preference" bzw. "set_personality" in suggestedActions hinzu!`.trim();
 
   const chatConfig = {
     systemInstruction,
-    maxOutputTokens: personality.responseLength === 'ausfuehrlich' ? 750 : 320,
+    maxOutputTokens: personality.responseLength === 'ausfuehrlich' ? 750 : 380,
   };
 
   const hasWorkspaceData =
@@ -932,41 +1929,100 @@ Wenn der Nutzer bittet, sich eine Vorliebe/Gewohnheit zu merken oder den Tonfall
     : `Eingang: "${message}"${compactHistory.length ? `\nVerlauf: ${JSON.stringify(compactHistory)}` : ''}`;
 
   const parts: any[] = [];
+  if (screenImageBase64) {
+    parts.push({ text: '[Bildschirmaufnahme:]' });
+    parts.push({ inlineData: { mimeType: 'image/jpeg', data: screenImageBase64 } });
+  }
   if (imageBase64) {
+    parts.push({ text: '[Kamerabild:]' });
     parts.push({ inlineData: { mimeType: 'image/jpeg', data: imageBase64 } });
   }
   parts.push({ text: promptText });
 
   const chatContents = [{ role: 'user', parts }];
   const chatT0 = Date.now();
-  const response = await generateWithModelFallback(
-    [
-      {
-        model: 'gemini-3.1-flash-lite',
-        config: { ...chatConfig, thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } },
-      },
-      {
-        model: 'gemini-4-hydrogen',
-        config: { ...chatConfig, thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } },
-      },
-    ],
-    chatContents,
-    10000,
-    true,
-    1150
-  );
-  const rawResponseText = response.text || '';
-  console.info(`[Chat] fallback resolved in ${Date.now() - chatT0}ms len=${rawResponseText.length}`);
-
-  const parsed = safeParseJson<{
+  let parsed: {
     reply?: string;
     speechText?: string;
+    audioBase64?: string | null;
+    audioFormat?: string;
     suggestedActions?: any[];
-  }>(rawResponseText, {
-    reply: rawResponseText.trim() || 'Anfrage verarbeitet.',
-    speechText: rawResponseText.trim() || 'Anfrage verarbeitet.',
-    suggestedActions: [],
-  });
+  } | null = null;
+
+  try {
+    const response = await generateWithModelFallback(
+      [
+        {
+          model: 'gemini-3.1-flash-lite',
+          config: { ...chatConfig, thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } },
+        },
+        {
+          model: 'gemini-4-hydrogen',
+          config: { ...chatConfig, thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } },
+        },
+      ],
+      chatContents,
+      10000,
+      true,
+      1150
+    );
+    const rawResponseText = response.text || '';
+    console.info(`[Chat] fallback resolved in ${Date.now() - chatT0}ms len=${rawResponseText.length}`);
+
+    parsed = safeParseJson<{
+      reply?: string;
+      speechText?: string;
+      suggestedActions?: any[];
+    }>(rawResponseText, {
+      reply: rawResponseText.trim() || 'Anfrage verarbeitet.',
+      speechText: rawResponseText.trim() || 'Anfrage verarbeitet.',
+      suggestedActions: [],
+    });
+  } catch (modelErr: any) {
+    if (/^\[SYSTEM_EVENT/i.test(message.trim())) {
+      return {
+        reply: '[SILENCE]',
+        speechText: '[SILENCE]',
+        newMemories: [] as any[],
+        suggestedActions: [] as any[],
+      };
+    }
+
+    const { liveInstruction, livePrompt } = buildLivePromptContext({
+      message,
+      compactHistory,
+      workspaceContext,
+      activeWebsiteContext,
+      userName,
+      berlinTimeStr,
+      personality,
+      memories,
+      hasCameraImage: Boolean(imageBase64),
+      hasScreenImage: Boolean(screenImageBase64),
+    });
+    const liveResult = await askJarvisViaLiveApi({
+      prompt: livePrompt,
+      systemInstruction: liveInstruction,
+      voiceName,
+      timeoutMs: 12000,
+      enableTools: shouldEnableLiveTools(message, activeWebsiteContext),
+      imageBase64,
+      screenImageBase64,
+    });
+    if (liveResult && (liveResult.text || liveResult.suggestedActions.length > 0)) {
+      const finalText =
+        liveResult.text || resolveToolActionFallbackText(liveResult.suggestedActions, personality.formality);
+      parsed = {
+        reply: finalText,
+        speechText: finalText,
+        audioBase64: liveResult.audioBase64,
+        audioFormat: 'audio/wav',
+        suggestedActions: liveResult.suggestedActions,
+      };
+    } else {
+      throw modelErr;
+    }
+  }
 
   const normalizedActions = Array.isArray(parsed.suggestedActions)
     ? parsed.suggestedActions.map((act: any) => {
@@ -992,6 +2048,14 @@ Wenn der Nutzer bittet, sich eine Vorliebe/Gewohnheit zu merken oder den Tonfall
               )))
         ) {
           resolvedType = 'build_website';
+        } else if (
+          lowerType === 'create_event' ||
+          lowerType === 'add_event' ||
+          lowerType === 'schedule_event' ||
+          lowerType === 'create_calendar_event' ||
+          lowerType === 'termin_eintragen'
+        ) {
+          resolvedType = 'create_event';
         }
         return {
           type: resolvedType,
@@ -1001,6 +2065,24 @@ Wenn der Nutzer bittet, sich eine Vorliebe/Gewohnheit zu merken oder den Tonfall
         };
       })
     : [];
+
+  if (
+    !normalizedActions.some((a) => a.type === 'create_blueprint') &&
+    /\b(?:baupl[aä]n(?:e|en)?|konstruktionsplan|explosionszeichnung|schaltplan|grundriss|bauanleitung\s*(?:bild|zeichnung)|(?:bild|zeichnung).*wie\s+man.*(?:baut|macht|herstellt))\b/i.test(
+      message
+    )
+  ) {
+    normalizedActions.unshift({
+      type: 'create_blueprint',
+      title: 'Bauplan erstellen',
+      description: 'Zeichnet ein detailliertes technisches Bauplan-Bild mit Bauschritten.',
+      payload: {
+        prompt: message,
+        title: 'Technischer Bauplan',
+        isUpdate: false,
+      },
+    });
+  }
 
   if (
     !normalizedActions.some((a) => a.type === 'build_website') &&
@@ -1038,9 +2120,26 @@ Wenn der Nutzer bittet, sich eine Vorliebe/Gewohnheit zu merken oder den Tonfall
     });
   }
 
+  if (
+    !normalizedActions.some((a) => a.type === 'kunden_anfrage') &&
+    /\b(?:kundenanfrage|kunden-anfrage|verfügbarkeit|zusammenarbeit|angebot\s+anfrag|(?:kunde|anfrage|e-?mail|mail|nachricht).*(?:preis|kostet)|(?:preis|kostet).*(?:angebot|projekt|paket|service|beratung|website|webseite|stunde|tag))\b/i.test(
+      message
+    )
+  ) {
+    normalizedActions.unshift({
+      type: 'kunden_anfrage',
+      title: 'Kundenanfrage als Entwurf beantworten',
+      description: 'Prüft USER.md & Kalender und erstellt einen Entwurf.',
+      payload: {
+        inquiryText: message,
+      },
+    });
+  }
+
   return {
     reply: parsed.reply || 'Anfrage verarbeitet.',
     speechText: parsed.speechText || parsed.reply || 'Anfrage verarbeitet.',
+    ...(parsed.audioBase64 ? { audioBase64: parsed.audioBase64, audioFormat: parsed.audioFormat || 'audio/wav' } : {}),
     newMemories: [] as any[],
     suggestedActions: normalizedActions,
   };
@@ -1056,6 +2155,7 @@ function buildLivePromptContext(params: {
   personality: ServerPersonalityConfig;
   memories: string[];
   hasCameraImage?: boolean;
+  hasScreenImage?: boolean;
 }) {
   const {
     message,
@@ -1067,6 +2167,7 @@ function buildLivePromptContext(params: {
     personality,
     memories,
     hasCameraImage,
+    hasScreenImage,
   } = params;
 
   const baseInstruction = buildPersonalitySystemPrompt({
@@ -1078,11 +2179,14 @@ function buildLivePromptContext(params: {
     berlinTimeStr,
   });
 
-  const visionDirective = hasCameraImage
-    ? '\nKAMERAHILFE (NUR IM NOTFALL / BEI UNKLARHEIT): Du erhältst ein stilles Kamerabild als Zusatzkontext. Wenn der gesprochene Text auch ohne Bild klar ist, ignoriere das Bild völlig und erwähne es nicht. Nutze das Bild NUR, wenn der Text unklar, unvollständig, deiktisch („das hier“, „was steht da“) oder ein Notfall/Problem ist, um den Text zu verstehen.'
+  const visualParts: string[] = [];
+  if (hasCameraImage) visualParts.push('das aktuelle Live-Kamerabild ([Kamerabild])');
+  if (hasScreenImage) visualParts.push('den aktuellen Screenshot des geteilten Bildschirms ([Bildschirmaufnahme])');
+  const visionDirective = visualParts.length
+    ? `\nVOLLE KAMERA- & BILDSCHIRMSICHT (AKTIV): Du siehst ${visualParts.join(' und ')}. Wenn der Nutzer fragt „Was siehst du?“, „Was siehst du aus der Kamera?“ oder „Was steht auf meinem Bildschirm?“, beschreibe genau und direkt, was im Bild zu sehen ist. Nutze das Bild selbstverständlich auch bei gezeigten Objekten oder deiktischen Fragen („das hier“).`
     : '';
 
-  const liveInstruction = `${baseInstruction}${visionDirective}\nNutze passende Tools direkt, wenn der Nutzer eine Aktion wünscht oder eine Kommunikationspräferenz bzw. seinen gewünschten Tonfall festlegt (set_personality / save_preference / toggle_camera).`;
+  const liveInstruction = `${baseInstruction}${visionDirective}\nNutze passende Tools direkt (z.B. create_event zum Kalendereintrag mit exakten ISO-Zeitstempeln basierend auf ${berlinTimeStr}, toggle_camera, toggle_screen_share, set_personality, save_preference, build_website, create_blueprint, plan_day). Wechsle niemals in separate App-Ansichten.`;
   const livePrompt = compactHistory.length
     ? `${compactHistory.map((h) => `${h.role === 'user' ? 'Nutzer' : 'Jarvis'}: ${h.text}`).join('\n')}\nNutzer: ${message}`
     : message;
@@ -1097,6 +2201,10 @@ function resolveToolActionFallbackText(actions: any[], formality: 'du' | 'sie'):
       return 'Alles klar, der Timer läuft.';
     case 'build_website':
       return 'Verstanden, ich baue das direkt.';
+    case 'create_blueprint':
+      return 'Verstanden, ich zeichne direkt den detaillierten Bauplan.';
+    case 'create_event':
+      return `Alles klar, ich bereite den Kalendereintrag "${primary.payload?.summary || 'Termin'}" vor.`;
     case 'play_music':
       return 'Musik wird gestartet.';
     case 'set_voice':
@@ -1109,8 +2217,12 @@ function resolveToolActionFallbackText(actions: any[], formality: 'du' | 'sie'):
       return 'Verstanden, das merke ich mir für künftige Gespräche.';
     case 'toggle_camera':
       return primary.payload?.enabled ? 'Kamera ist jetzt aktiv.' : 'Kamera ist ausgeschaltet.';
+    case 'toggle_screen_share':
+      return primary.payload?.enabled ? 'Bildschirmfreigabe wird gestartet.' : 'Bildschirmfreigabe beendet.';
     case 'plan_day':
       return 'Ich erstelle direkt deinen strukturierten Tagesplan.';
+    case 'kunden_anfrage':
+      return 'Ich prüfe USER.md und deinen Kalender für den Antwortentwurf.';
     default:
       return 'Erledigt.';
   }
@@ -1119,7 +2231,7 @@ function resolveToolActionFallbackText(actions: any[], formality: 'du' | 'sie'):
 function shouldEnableLiveTools(message: string, activeWebsiteContext: any): boolean {
   return (
     Boolean(activeWebsiteContext) ||
-    /(?:website|webseite|timer|wecker|countdown|musik|song|handy|android|stimme|voice|energiespar|chat\s*löschen|humor|sarkasm|ironie|lockerer|ernster|kürzer|ausführlicher|länger|duze|sieze|du\s+mich|sie\s+mich|merk\s*dir|merke\s*dir|erinnere\s*dich|ab\s*jetzt|künftig|bevorzug|präferenz|tonfall|kamera|webcam|siehst|schau|tag\s*plan|tagesplan|tagesablauf)/i.test(
+    /(?:website|webseite|baupl[aä]n|konstruktionsplan|explosionszeichnung|schaltplan|grundriss|timer|wecker|countdown|musik|song|handy|android|stimme|voice|energiespar|chat\s*löschen|humor|sarkasm|ironie|lockerer|ernster|kürzer|ausführlicher|länger|duze|sieze|du\s+mich|sie\s+mich|merk\s*dir|merke\s*dir|erinnere\s*dich|ab\s*jetzt|künftig|bevorzug|präferenz|tonfall|kamera|kemera|webcam|bildschirm|biltschirm|screen|desktop|monitor|freigabe|teilen|siehst|schau|guck|zeig|halt|termin|kalender|kalendar|eintrag|trag.*ein|anleg|meeting|verabred|tag\s*plan|tagesplan|tagesablauf|kundenanfrage|kunden-anfrage|preis|verfügbarkeit|zusammenarbeit|angebot)/i.test(
       message
     )
   );
@@ -1150,6 +2262,7 @@ app.post('/api/gemini/chat', async (req, res) => {
     const userName = typeof body.userName === 'string' && body.userName.trim() ? body.userName.trim() : defaultName;
     const voiceName = typeof body.voiceName === 'string' && ALLOWED_TTS_VOICES.has(body.voiceName) ? body.voiceName : 'Charon';
     const imageBase64 = sanitizeImageBase64(body.imageBase64);
+    const screenImageBase64 = sanitizeImageBase64(body.screenImageBase64);
 
     if (!message.trim()) {
       return res.status(400).json({ error: 'Message is required' });
@@ -1173,11 +2286,12 @@ app.post('/api/gemini/chat', async (req, res) => {
     }));
 
     const isSystemEvent = /^\[SYSTEM_EVENT/i.test(message.trim());
-    const needsComplexWorkspaceAction = /(?:e-?mail|mail|kalender|termin|aufgabe|task)\s+(?:send|schick|schreib|verfass|erstell|plan|trag)/i.test(
+    const needsComplexWorkspaceAction = /(?:e-?mail|mail|aufgabe|task)\s+(?:send|schick|schreib|verfass|erstell)/i.test(
       message
     );
+    const needsWebSearch = needsLiveWebSearch(message, compactHistory, activeWebsiteContext);
 
-    if (!isSystemEvent && !needsComplexWorkspaceAction) {
+    if (!isSystemEvent && !needsComplexWorkspaceAction && !needsWebSearch) {
       const { liveInstruction, livePrompt } = buildLivePromptContext({
         message,
         compactHistory,
@@ -1188,17 +2302,17 @@ app.post('/api/gemini/chat', async (req, res) => {
         personality,
         memories,
         hasCameraImage: Boolean(imageBase64),
+        hasScreenImage: Boolean(screenImageBase64),
       });
       const enableTools = shouldEnableLiveTools(message, activeWebsiteContext);
       const liveResult = await askJarvisViaLiveApi({
-        prompt: imageBase64
-          ? `${livePrompt}\n(Stille Verständnishilfe: Nutze das angehängte Kamerabild nur, falls der Text oben allein unklar, visuell oder ein Notfall ist.)`
-          : livePrompt,
+        prompt: livePrompt,
         systemInstruction: liveInstruction,
         voiceName,
         timeoutMs: 9500,
         enableTools,
         imageBase64,
+        screenImageBase64,
       });
       if (liveResult && (liveResult.text || liveResult.suggestedActions.length > 0)) {
         const finalText = liveResult.text || resolveToolActionFallbackText(liveResult.suggestedActions, personality.formality);
@@ -1223,6 +2337,7 @@ app.post('/api/gemini/chat', async (req, res) => {
       personality,
       memories,
       imageBase64,
+      screenImageBase64,
     });
     return res.json(fallbackResult);
   } catch (error: any) {
@@ -1260,6 +2375,7 @@ app.post('/api/gemini/chat-stream', async (req, res) => {
   const userName = typeof body.userName === 'string' && body.userName.trim() ? body.userName.trim() : defaultName;
   const voiceName = typeof body.voiceName === 'string' && ALLOWED_TTS_VOICES.has(body.voiceName) ? body.voiceName : 'Charon';
   const imageBase64 = sanitizeImageBase64(body.imageBase64);
+  const screenImageBase64 = sanitizeImageBase64(body.screenImageBase64);
 
   if (!message.trim()) {
     return res.status(400).json({ error: 'Message is required' });
@@ -1300,6 +2416,56 @@ app.post('/api/gemini/chat-stream', async (req, res) => {
       text: String(h?.text || h?.content || '').slice(0, 380),
     }));
 
+    const isSystemEvent = /^\[SYSTEM_EVENT/i.test(message.trim());
+    const needsComplexWorkspaceAction = /(?:e-?mail|mail|aufgabe|task)\s+(?:send|schick|schreib|verfass|erstell)/i.test(
+      message
+    );
+    const needsWebSearch = needsLiveWebSearch(message, compactHistory, activeWebsiteContext);
+
+    if (!isSystemEvent && !needsComplexWorkspaceAction && !needsWebSearch) {
+      const { liveInstruction, livePrompt } = buildLivePromptContext({
+        message,
+        compactHistory,
+        workspaceContext,
+        activeWebsiteContext,
+        userName,
+        berlinTimeStr,
+        personality,
+        memories,
+        hasCameraImage: Boolean(imageBase64),
+        hasScreenImage: Boolean(screenImageBase64),
+      });
+      const enableTools = shouldEnableLiveTools(message, activeWebsiteContext);
+      const liveResult = await askJarvisViaLiveApi({
+        prompt: livePrompt,
+        systemInstruction: liveInstruction,
+        voiceName,
+        timeoutMs: 11000,
+        enableTools,
+        imageBase64,
+        screenImageBase64,
+        onTextDelta: (delta) => {
+          sendSse({ type: 'delta', text: delta });
+        },
+      });
+      if (clientClosed || res.writableEnded) return;
+      if (liveResult && (liveResult.text || liveResult.suggestedActions.length > 0)) {
+        const finalText =
+          liveResult.text || resolveToolActionFallbackText(liveResult.suggestedActions, personality.formality);
+        sendSse({
+          type: 'done',
+          reply: finalText,
+          speechText: finalText,
+          audioBase64: liveResult.audioBase64,
+          audioFormat: 'audio/wav',
+          newMemories: [],
+          suggestedActions: liveResult.suggestedActions,
+        });
+        if (!res.writableEnded) res.end();
+        return;
+      }
+    }
+
     const fallbackResult = await runJarvisTextChatFallback({
       message,
       compactHistory,
@@ -1310,6 +2476,8 @@ app.post('/api/gemini/chat-stream', async (req, res) => {
       personality,
       memories,
       imageBase64,
+      screenImageBase64,
+      voiceName,
     });
 
     if (clientClosed || res.writableEnded) return;
@@ -1475,7 +2643,7 @@ async function generateStreamTextWithFallback(
         }
 
         if (isTransientGeminiError(err)) {
-          setModelCooldown(attempt.model, 45_000, 'transient');
+          setModelCooldown(attempt.model, 30_000, 'transient');
           if (hasAnotherCandidate) {
             if (!requeued.has(attempt.model)) {
               requeued.add(attempt.model);
@@ -1485,13 +2653,15 @@ async function generateStreamTextWithFallback(
             break;
           }
           if (retry < maxRetries - 1) {
-            await sleepMs(750);
+            const backoffMs = 900 * (retry + 1) + Math.floor(Math.random() * 300);
+            await sleepMs(backoffMs);
             continue;
           }
           break;
         }
 
-        console.info(`[GeminiStream] ${attempt.model} failed (${String(err?.message || err).slice(0, 100)})`);
+        const reason = isQuotaError(err) ? 'quota' : isTransientGeminiError(err) ? 'busy' : 'unavailable';
+        console.info(`[GeminiStream] ${attempt.model} failover (${reason})`);
         break;
       }
     }
@@ -1590,6 +2760,175 @@ async function generateWebsiteViaLiveApi(params: {
           onclose: () => {
             if (!settled) {
               finish(new Error('LiveWebsite closed before deliver_website'));
+            }
+          },
+        },
+      })
+      .then((liveSession) => {
+        if (settled) {
+          try {
+            liveSession.close();
+          } catch {}
+          return;
+        }
+        session = liveSession;
+        liveSession.sendRealtimeInput({ text: userContent });
+      })
+      .catch((err) => finish(err));
+  });
+}
+
+async function generateBlueprintViaLiveApi(params: {
+  userContent: string;
+  systemInstruction: string;
+  timeoutMs?: number;
+}): Promise<{
+  title?: string;
+  category?: string;
+  summary?: string;
+  speechText?: string;
+  scale?: string;
+  dimensions?: string;
+  materials?: string[];
+  tools?: string[];
+  steps?: Array<{ step: number; title: string; detail: string }>;
+  safetyNotes?: string[];
+  svg: string;
+} | null> {
+  if (Date.now() < liveChatCooldownUntil.value) return null;
+  const { userContent, systemInstruction, timeoutMs = 45000 } = params;
+  const t0 = Date.now();
+  let session: any = null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  const liveBlueprintInstruction = `Du bist ein leitender Konstruktionsingenieur und CAD-Zeichner.
+Antworte NIEMALS mit Text oder Sprache! Rufe SOFORT und AUSSCHLIESSLICH das Tool "deliver_blueprint" auf.
+
+Erstelle im Tool-Aufruf "deliver_blueprint":
+1. Deutsche Bauanleitung (title, category, summary, speechText ohne Ziffern, scale, dimensions, materials mit Maßen/Stückzahl, tools, 4-5 detaillierte Bau-steps, safetyNotes).
+2. Im Parameter "svg": Eine vollständige, saubere technische 1600x1000 Blaupause (<svg viewBox="0 0 1600 1000" xmlns="http://www.w3.org/2000/svg">...</svg>):
+   - Hintergrund #06142c mit 20px-Raster (#0d2650), 100px-Hauptraster (#173e7a), Schraffur-Pattern id="hatch", Pfeil-Marker id="arrow", CAD-Rahmen x="24" y="24" width="1552" height="952".
+   - Zone 1 (x=48..960, y=54..645): Hauptansicht & Schnitt A-A mit Konturen (#f0f9ff), Innenleben (#7dd3fc), Mittellinien (#38bdf8), mindestens 4 Maßlinien mit Millimeterangaben und Positionsnummern ①-⑥.
+   - Zone 2 (x=985..1552, y=54..645): Explosionszeichnung mit Montage-Achsen und Teilelegende ①-⑥.
+   - Zone 3 (x=48..1125, y=670..952): 4 Technik-Boxen (Schritt 1 -> 2 -> 3 -> 4) mit kleinen Skizzen und Montage-Text.
+   - Zone 4 (x=1145..1552, y=670..952): DIN-Schriftfeld mit Titel, Maßstab und Gesamtmaßen.`;
+
+  return await new Promise((resolve, reject) => {
+    let settled = false;
+    let nudged = false;
+    let toolReceived = false;
+    const finish = (err?: any, value?: any) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (session) {
+        try {
+          session.close();
+        } catch {}
+      }
+      if (err) reject(err);
+      else resolve(value);
+    };
+
+    timer = setTimeout(() => {
+      finish(new Error(`ETIMEDOUT: gemini-3.8-live deliver_blueprint exceeded ${timeoutMs}ms`));
+    }, timeoutMs);
+
+    ai.live
+      .connect({
+        model: 'gemini-3.8-live',
+        config: {
+          responseModalities: [Modality.AUDIO],
+          systemInstruction: liveBlueprintInstruction,
+          tools: [
+            {
+              functionDeclarations: [
+                {
+                  name: 'deliver_blueprint',
+                  description: 'Liefert den fertigen technischen Bauplan als SVG-Blaupause samt Materialliste, Werkzeugen und Schritt-für-Schritt-Bauanleitung aus.',
+                  parameters: {
+                    type: Type.OBJECT,
+                    properties: {
+                      title: { type: Type.STRING, description: 'Prägnanter deutscher Titel' },
+                      category: { type: Type.STRING, description: 'Fachbereich (z.B. Mechanik, Elektronik, Holzbau)' },
+                      summary: { type: Type.STRING, description: '1-2 Sätze über Aufbau und Funktion' },
+                      speechText: { type: Type.STRING, description: 'Kurzer deutscher Bestätigungssatz ohne Ziffern' },
+                      scale: { type: Type.STRING, description: 'Maßstab z.B. 1:5' },
+                      dimensions: { type: Type.STRING, description: 'Gesamtmaße z.B. 240 x 180 x 260 mm' },
+                      materials: { type: Type.ARRAY, items: { type: Type.STRING } },
+                      tools: { type: Type.ARRAY, items: { type: Type.STRING } },
+                      steps: {
+                        type: Type.ARRAY,
+                        items: {
+                          type: Type.OBJECT,
+                          properties: {
+                            step: { type: Type.NUMBER },
+                            title: { type: Type.STRING },
+                            detail: { type: Type.STRING },
+                          },
+                          required: ['step', 'title', 'detail'],
+                        },
+                      },
+                      safetyNotes: { type: Type.ARRAY, items: { type: Type.STRING } },
+                      svg: { type: Type.STRING, description: 'Vollständiges <svg viewBox="0 0 1600 1000" xmlns="http://www.w3.org/2000/svg">...</svg> Dokument mit allen 4 CAD-Zonen' },
+                    },
+                    required: ['title', 'summary', 'materials', 'tools', 'steps', 'svg'],
+                  },
+                },
+              ],
+            },
+          ],
+        },
+        callbacks: {
+          onmessage: (msg: LiveServerMessage) => {
+            const calls = msg.toolCall?.functionCalls;
+            if (calls?.length) {
+              toolReceived = true;
+              const call = calls.find((c) => c.name === 'deliver_blueprint') || calls[0];
+              const args = (call?.args && typeof call.args === 'object' ? call.args : {}) as Record<string, any>;
+              const svgStr = String(args.svg || '').trim();
+              console.info(
+                `[LiveBlueprint] deliver_blueprint succeeded in ${Date.now() - t0}ms svgLen=${svgStr.length}`
+              );
+              try {
+                session?.sendToolResponse({
+                  functionResponses: [
+                    {
+                      id: call.id,
+                      name: call.name,
+                      response: { ok: true },
+                    },
+                  ],
+                });
+              } catch {}
+              finish(undefined, {
+                title: typeof args.title === 'string' ? args.title : undefined,
+                category: typeof args.category === 'string' ? args.category : undefined,
+                summary: typeof args.summary === 'string' ? args.summary : undefined,
+                speechText: typeof args.speechText === 'string' ? args.speechText : undefined,
+                scale: typeof args.scale === 'string' ? args.scale : undefined,
+                dimensions: typeof args.dimensions === 'string' ? args.dimensions : undefined,
+                materials: Array.isArray(args.materials) ? args.materials.map(String) : [],
+                tools: Array.isArray(args.tools) ? args.tools.map(String) : [],
+                steps: Array.isArray(args.steps) ? args.steps : [],
+                safetyNotes: Array.isArray(args.safetyNotes) ? args.safetyNotes.map(String) : [],
+                svg: svgStr,
+              });
+              return;
+            }
+            if ((msg as any)?.serverContent?.turnComplete && !toolReceived && !nudged && session) {
+              nudged = true;
+              try {
+                session.sendRealtimeInput({
+                  text: 'Bitte rufe jetzt direkt das Tool deliver_blueprint mit dem vollständigen Bauplan und SVG auf.',
+                });
+              } catch {}
+            }
+          },
+          onerror: (err: any) => finish(err || new Error('LiveBlueprint error')),
+          onclose: () => {
+            if (!settled) {
+              finish(new Error('LiveBlueprint closed before deliver_blueprint'));
             }
           },
         },
@@ -1744,7 +3083,8 @@ Antworte AUSSCHLIESSLICH mit dem kompakten Metadaten-Block gefolgt vom vollstän
         );
       } catch (err: any) {
         lastError = err;
-        console.info(`[Website] Primary flash-lite skipped/failed (${String(err?.message || err).slice(0, 90)}); trying gemini-4-hydrogen stream.`);
+        const reason = isQuotaError(err) ? 'quota' : isTransientGeminiError(err) ? 'busy' : 'retry';
+        console.info(`[Website] Primary flash-lite skipped (${reason}); trying gemini-4-hydrogen stream.`);
       }
     }
 
@@ -1774,7 +3114,8 @@ Antworte AUSSCHLIESSLICH mit dem kompakten Metadaten-Block gefolgt vom vollstän
         );
       } catch (err: any) {
         lastError = err;
-        console.info(`[Website] gemini-4-hydrogen stream failed (${String(err?.message || err).slice(0, 90)}); trying Live API.`);
+        const reason = isQuotaError(err) ? 'quota' : isTransientGeminiError(err) ? 'busy' : 'retry';
+        console.info(`[Website] gemini-4-hydrogen stream skipped (${reason}); trying Live API.`);
       }
     }
 
@@ -1884,6 +3225,318 @@ Antworte AUSSCHLIESSLICH mit dem kompakten Metadaten-Block gefolgt vom vollstän
           ? 'Die Website-Erstellung hat zu lange gedauert. Bitte versuchen Sie es mit einer kurzen Beschreibung erneut.'
           : error?.message || 'Fehler bei der Website-Erstellung';
     console.warn(`Website generation failed (${statusCode}):`, String(error?.message || error).slice(0, 140));
+
+    if (wantsStream) {
+      sendSse({ type: 'error', error: userMessage });
+      if (!res.writableEnded) res.end();
+      return;
+    }
+
+    return res.status(statusCode).json({ error: userMessage });
+  }
+});
+
+function sanitizeAndEnhanceBlueprintSvg(rawSvg: string, fallbackTitle: string): string {
+  let svg = String(rawSvg || '').trim();
+  svg = svg
+    .replace(/^```(?:svg|xml|html)?\s*/i, '')
+    .replace(/```\s*$/i, '')
+    .trim();
+
+  const startIdx = svg.search(/<svg[\s>]/i);
+  if (startIdx > 0) svg = svg.slice(startIdx);
+  const endIdx = svg.search(/<\/svg>/i);
+  if (endIdx !== -1) svg = svg.slice(0, endIdx + 6);
+
+  if (!/<svg[\s>]/i.test(svg)) return '';
+  if (!/<\/svg>/i.test(svg)) svg += '\n</svg>';
+
+  // Strip scripts, foreignObject, and inline event handlers for clean standalone image rendering
+  svg = svg
+    .replace(/<script\b[\s\S]*?<\/script>/gi, '')
+    .replace(/<foreignObject\b[\s\S]*?<\/foreignObject>/gi, '')
+    .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+    .replace(/javascript\s*:/gi, '');
+
+  if (!/xmlns\s*=/i.test(svg)) {
+    svg = svg.replace(/<svg\b/i, '<svg xmlns="http://www.w3.org/2000/svg"');
+  }
+  if (!/viewBox\s*=/i.test(svg)) {
+    svg = svg.replace(/<svg\b/i, '<svg viewBox="0 0 1600 1000"');
+  }
+  if (!/<title>/i.test(svg)) {
+    const safeTitle = fallbackTitle.replace(/[<>&"]/g, '');
+    svg = svg.replace(/<svg([^>]*)>/i, `<svg$1>\n  <title>${safeTitle}</title>`);
+  }
+
+  return svg.trim();
+}
+
+// 1b. Technical Blueprint Image & Step-by-Step Construction Guide Generator
+app.post('/api/gemini/generate-blueprint', async (req, res) => {
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
+  const previousSvg = typeof body.previousSvg === 'string' ? body.previousSvg : '';
+  const previousTitle = typeof body.previousTitle === 'string' ? body.previousTitle : '';
+  const wantsStream =
+    Boolean(body.stream) ||
+    String(req.headers.accept || '').includes('text/event-stream');
+
+  if (!prompt) {
+    return res.status(400).json({ error: 'Prompt is required' });
+  }
+
+  let clientClosed = false;
+  if (wantsStream) {
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+    res.on('close', () => {
+      if (!res.writableFinished) clientClosed = true;
+    });
+  }
+
+  const sendSse = (payload: Record<string, any>) => {
+    if (!wantsStream || clientClosed || res.writableEnded) return;
+    res.write(`data: ${JSON.stringify(payload)}\n\n`);
+  };
+
+  let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
+  let lastPercentSent = 10;
+  const estimatedTargetChars = 11000;
+
+  const emitProgress = (chars: number, phase: string, explicitPercent?: number) => {
+    const rawPct =
+      typeof explicitPercent === 'number'
+        ? explicitPercent
+        : Math.round((chars / estimatedTargetChars) * 86) + 10;
+    const bounded = Math.min(98, Math.max(lastPercentSent, rawPct));
+    lastPercentSent = bounded;
+    sendSse({ type: 'progress', chars, percent: bounded, phase });
+  };
+
+  if (wantsStream) {
+    sendSse({ type: 'progress', chars: 0, percent: 10, phase: 'initializing' });
+    heartbeatTimer = setInterval(() => {
+      const tickPct = Math.min(88, lastPercentSent + 6);
+      lastPercentSent = tickPct;
+      sendSse({ type: 'progress', chars: Math.round((tickPct / 100) * estimatedTargetChars), percent: tickPct, phase: 'drafting' });
+    }, 850);
+  }
+
+  try {
+    const blueprintInstruction = `
+Du bist ein leitender Maschinenbau-, Elektronik- und Architektur-Konstruktionsingenieur sowie technischer CAD-Zeichner.
+Erstelle für JEDES gewünschte Objekt, Gerät, Bauwerk, System oder DIY-Projekt einen hochdetaillierten technischen Bauplan (als präzise Vektor-Blaupause im Format 1600×1000) samt vollständiger Schritt-für-Schritt-Bauanleitung, die genau zeigt, WIE man es baut.
+
+### AUSGABEFORMAT (STRIKT EINHALTEN, KEINE MARKDOWN-BACKTIPS)
+<JARVIS_BLUEPRINT_META>
+{
+  "title": "Prägnanter deutscher Titel (2-5 Wörter)",
+  "category": "z.B. Mechanik | Elektronik | Holzbau | Robotik | Architektur | Energie | Alltag",
+  "summary": "1-2 präzise Sätze auf Deutsch über Aufbau und Funktionsweise.",
+  "speechText": "1 kurzer natürlicher deutscher Bestätigungssatz ohne Ziffern.",
+  "scale": "z.B. 1:5 oder 1:1",
+  "dimensions": "z.B. 620 × 380 × 240 mm",
+  "materials": ["Material / Bauteil 1 mit exakten Maßen und Stückzahl", "... (5-10 Einträge)"],
+  "tools": ["Werkzeug 1", "... (3-7 Einträge)"],
+  "steps": [
+    {"step": 1, "title": "Vorbereitung & Zuschnitt", "detail": "Konkrete, nachvollziehbare Anweisung mit Maßen, Bohrungen, Verbindungen oder Schaltung."},
+    {"step": 2, "title": "...", "detail": "..."},
+    {"step": 3, "title": "...", "detail": "..."},
+    {"step": 4, "title": "...", "detail": "..."},
+    {"step": 5, "title": "Endmontage & Funktionsprüfung", "detail": "..."}
+  ],
+  "safetyNotes": ["Relevanter Sicherheits- oder Toleranzhinweis"]
+}
+</JARVIS_BLUEPRINT_META>
+<svg viewBox="0 0 1600 1000" xmlns="http://www.w3.org/2000/svg">
+  ... vollständige technische CAD-Blaupause ...
+</svg>
+
+### CAD-ZEICHENREGELN FÜR DAS <svg> (1600×1000, SEHR DETAILLIERT & SAUBER)
+1. **Hintergrund & Raster (<defs>)**:
+   - Tiefblauer Blaupausen-Hintergrund (\`<rect width="1600" height="1000" fill="#06142c"/>\`).
+   - Feines 20px-Raster (\`#0d2650\`) + 100px-Hauptraster (\`#173e7a\`) über \`<pattern>\` + Schraffur-Pattern (\`id="hatch"\`) für Schnittflächen!
+   - Äußerer CAD-Rahmen \`x="24" y="24" width="1552" height="952"\` mit Koordinatenmarkern (A-H oben/unten, 1-5 links/rechts).
+   - Pfeilspitzen-Marker (\`<marker id="arrow" ...>\`) für saubere Maßlinien!
+2. **4-Zonen-Layout (KEINE überlappenden Texte!)**:
+   - **Zone 1 (Links oben, \`x=48..960, y=54..645\`) — HAUPTANSICHT & SCHNITT A-A**:
+     Zeichne das reale Objekt mit äußeren Konturen (\`stroke="#f0f9ff" stroke-width="2.4"\`), inneren Baugruppen/Mechanik/Verkabelung (\`stroke="#7dd3fc" stroke-width="1.4"\`), verdeckten Kanten (\`stroke-dasharray="7 4"\`), Mittellinien (\`stroke="#38bdf8" stroke-dasharray="14 4 3 4"\`), Schraffuren an Schnittflächen, mindestens 4 echten Maßlinien mit \`marker-start\`/\`marker-end\` und Millimeter-/Zentimeterangaben sowie runden Positionsnummern ① ② ③ ④ ⑤ ⑥ mit Hinweislinien auf konkrete Bauteile!
+   - **Zone 2 (Rechts oben, \`x=985..1552, y=54..645\`) — EXPLOSIONSZEICHNUNG & TEILELEGENDE**:
+     Zeichne die zerlegten Hauptkomponenten entlang gestrichelter Montage-Achsen (wie Teil ① in ② greift, Schrauben/Kabel/Lager) + darunter kompakte Legende ①–⑥ passend zu den Positionsnummern.
+   - **Zone 3 (Unten links, \`x=48..1125, y=670..952\`) — SO WIRD ES GEBAUT (SCHRITT 1 → 2 → 3 → 4)**:
+     4 nebeneinanderliegende Technik-Boxen (je ~255×240px) mit klaren Mini-Illustrationen zu jedem Bauschritt (1. Rohbau/Zuschnitt, 2. Kern/Elektronik/Mechanik einsetzen, 3. Verbinden/Verschrauben/Verdrahten, 4. Kalibrieren & Endtest) mit Pfeilen, Werkzeug-/Montagesymbolen und kurzen deutschen Bildunterschriften.
+   - **Zone 4 (Unten rechts, \`x=1145..1552, y=670..952\`) — DIN-SCHRIFTFELD**:
+     Sauberes technisches Schriftfeld mit Titel, Maßstab, Gesamtmaßen, Projektionssymbol und Zeichnungsnummer.
+3. **Sicherheit & Lesbarkeit**: KEIN \`<script>\`, KEINE \`on*\`-Attribute, KEINE externen Bild-URLs. Nutze \`font-family="JetBrains Mono, Consolas, monospace"\` für Maße/Codes und \`font-family="Plus Jakarta Sans, Arial, sans-serif"\` für Titel/Beschriftungen. Achte strikt darauf, dass alle Textboxen genug Platz haben und sich nichts überlagert.
+`.trim();
+
+    const userContent = previousSvg
+      ? `Bestehender Bauplan ("${previousTitle || 'Bauplan'}"):\n${previousSvg.slice(0, 48000)}\n\nGewünschte Erweiterung oder Änderung:\n"${prompt}"`
+      : `Erstelle einen hochdetaillierten technischen Bauplan (Vektor-Blaupause + vollständige Schritt-für-Schritt-Anleitung, wie man es baut) für:\n"${prompt}"`;
+
+    const bpConfig = {
+      systemInstruction: blueprintInstruction,
+      maxOutputTokens: 12288,
+    };
+
+    let rawText = '';
+    let liveMeta: Record<string, any> | null = null;
+    let lastError: any = null;
+    let lastEmittedChars = 0;
+
+    // 1. Primary path via Live API (gemini-3.8-live deliver_blueprint tool) for reliable fast generation
+    if (Date.now() >= liveChatCooldownUntil.value) {
+      try {
+        const liveResult = await generateBlueprintViaLiveApi({
+          userContent,
+          systemInstruction: blueprintInstruction,
+          timeoutMs: 45000,
+        });
+        if (liveResult?.svg) {
+          rawText = liveResult.svg;
+          liveMeta = liveResult;
+          emitProgress(rawText.length, 'finalizing', 96);
+        }
+      } catch (err: any) {
+        lastError = err;
+        console.info('[Blueprint] Live API primary deferred; trying streaming text fallback.');
+      }
+    }
+
+    // 2. Fallback: fast streaming on gemini-3.1-flash-lite if not on cooldown
+    if (!rawText && !getActiveModelCooldown('gemini-3.1-flash-lite')) {
+      try {
+        rawText = await generateStreamTextWithFallback(
+          [
+            {
+              model: 'gemini-3.1-flash-lite',
+              config: { ...bpConfig, thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } },
+            },
+          ],
+          [{ role: 'user', parts: [{ text: userContent }] }],
+          {
+            firstChunkTimeoutMs: 12000,
+            chunkIdleTimeoutMs: 16000,
+            totalTimeoutMs: 50000,
+            onChunk: (acc) => {
+              if (wantsStream && acc.length - lastEmittedChars >= 450) {
+                lastEmittedChars = acc.length;
+                emitProgress(acc.length, 'drafting');
+              }
+            },
+          }
+        );
+      } catch (err: any) {
+        lastError = err;
+        const reason = isQuotaError(err) ? 'quota' : isTransientGeminiError(err) ? 'busy' : 'retry';
+        console.info(`[Blueprint] flash-lite deferred (${reason}); trying gemini-4-hydrogen.`);
+      }
+    }
+
+    // 3. Secondary fallback: gemini-4-hydrogen if available
+    if (!rawText && !getActiveModelCooldown('gemini-4-hydrogen')) {
+      try {
+        rawText = await generateStreamTextWithFallback(
+          [
+            {
+              model: 'gemini-4-hydrogen',
+              config: { ...bpConfig, thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } },
+            },
+          ],
+          [{ role: 'user', parts: [{ text: userContent }] }],
+          {
+            firstChunkTimeoutMs: 16000,
+            chunkIdleTimeoutMs: 18000,
+            totalTimeoutMs: 55000,
+            onChunk: (acc) => {
+              if (wantsStream && acc.length - lastEmittedChars >= 450) {
+                lastEmittedChars = acc.length;
+                emitProgress(acc.length, 'drafting');
+              }
+            },
+          }
+        );
+      } catch (err: any) {
+        lastError = err;
+        const reason = isQuotaError(err) ? 'quota' : isTransientGeminiError(err) ? 'busy' : 'retry';
+        console.info(`[Blueprint] gemini-4-hydrogen deferred (${reason}).`);
+      }
+    }
+
+    if (!rawText) {
+      throw lastError || new Error('Bauplan konnte nicht erstellt werden.');
+    }
+
+    if (heartbeatTimer) clearInterval(heartbeatTimer);
+
+    const metaMatch = rawText.match(/<JARVIS_BLUEPRINT_META>\s*([\s\S]*?)\s*<\/JARVIS_BLUEPRINT_META>/i);
+    const meta = liveMeta
+      ? liveMeta
+      : metaMatch
+        ? safeParseJson<Record<string, any>>(metaMatch[1], {})
+        : {};
+    const rawBody = liveMeta
+      ? rawText
+      : metaMatch
+        ? rawText.replace(metaMatch[0], '').trim()
+        : rawText;
+
+    const title = String(meta.title || previousTitle || 'Technischer Bauplan').trim().slice(0, 120);
+    const svg = sanitizeAndEnhanceBlueprintSvg(rawBody, title);
+
+    if (!svg || svg.length < 200) {
+      throw new Error('Der gezeichnete Bauplan war unvollständig. Bitte erneut versuchen.');
+    }
+
+    const steps = Array.isArray(meta.steps)
+      ? meta.steps
+          .map((s: any, i: number) => ({
+            step: Number(s?.step || i + 1),
+            title: String(s?.title || `Schritt ${i + 1}`).trim(),
+            detail: String(s?.detail || '').trim(),
+          }))
+          .filter((s: any) => s.title || s.detail)
+      : [];
+
+    const resultPayload = {
+      title,
+      category: String(meta.category || 'Konstruktion').trim(),
+      summary: String(meta.summary || 'Detaillierter technischer Bauplan mit Schritt-für-Schritt-Montageanleitung.').trim(),
+      speechText: String(meta.speechText || 'Der detaillierte Bauplan ist fertig und steht bereit.').trim(),
+      scale: String(meta.scale || '1:5').trim(),
+      dimensions: String(meta.dimensions || 'Standardmaß').trim(),
+      materials: Array.isArray(meta.materials) ? meta.materials.map((m: any) => String(m)).filter(Boolean) : [],
+      tools: Array.isArray(meta.tools) ? meta.tools.map((t: any) => String(t)).filter(Boolean) : [],
+      steps,
+      safetyNotes: Array.isArray(meta.safetyNotes) ? meta.safetyNotes.map((n: any) => String(n)).filter(Boolean) : [],
+      svg,
+      percent: 100,
+    };
+
+    if (wantsStream) {
+      sendSse({ type: 'done', ...resultPayload });
+      if (!res.writableEnded) res.end();
+      return;
+    }
+
+    return res.json(resultPayload);
+  } catch (error: any) {
+    if (heartbeatTimer) clearInterval(heartbeatTimer);
+    const busy = isTransientGeminiError(error);
+    const quota = isQuotaError(error);
+    const timedOut = String(error?.message || '').includes('ETIMEDOUT');
+    const statusCode = busy ? 503 : quota ? 429 : timedOut ? 504 : 500;
+    const userMessage = busy
+      ? 'Der Bauplan-Generator ist momentan stark ausgelastet. Bitte versuchen Sie es gleich erneut.'
+      : quota
+        ? 'Das aktuelle KI-Anfragelimit wurde vorübergehend erreicht. Bitte versuchen Sie es gleich erneut.'
+        : timedOut
+          ? 'Die Bauplan-Erstellung hat zu lange gedauert. Bitte versuchen Sie es erneut.'
+          : error?.message || 'Fehler bei der Bauplan-Erstellung';
+    console.warn(`Blueprint generation failed (${statusCode}):`, String(error?.message || error).slice(0, 140));
 
     if (wantsStream) {
       sendSse({ type: 'error', error: userMessage });
@@ -2028,13 +3681,358 @@ app.post('/api/discord/alert', async (req, res) => {
   }
 });
 
-// 3. Autonomous Email Triage & Auto-Drafting Engine with Discord Alarm Watchdog
+// --- KUNDEN-ANFRAGE SKILL & USER.md ENGINE ---
+const USER_MD_PATH = fs.existsSync(path.resolve(__dirname, 'USER.md'))
+  ? path.resolve(__dirname, 'USER.md')
+  : path.resolve(process.cwd(), 'USER.md');
+const KUNDEN_ANFRAGE_SKILL_PATH = fs.existsSync(path.resolve(__dirname, 'skills', 'kunden-anfrage', 'SKILL.md'))
+  ? path.resolve(__dirname, 'skills', 'kunden-anfrage', 'SKILL.md')
+  : path.resolve(process.cwd(), 'skills', 'kunden-anfrage', 'SKILL.md');
+
+function stripMarkdownHtmlComments(md: string): string {
+  return String(md || '').replace(/<!--[\s\S]*?-->/g, '').trim();
+}
+
+function hasActiveOffersInUserMd(md: string): boolean {
+  const clean = stripMarkdownHtmlComments(md);
+  const offersMatch = clean.match(/##\s*Angebote[^\n]*\n([\s\S]*?)(?=\n##\s|$)/i);
+  if (!offersMatch) return false;
+  const lines = offersMatch[1]
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0 && !l.startsWith('#'));
+  return lines.length > 0;
+}
+
+function readUserMdFromDisk(): string {
+  try {
+    if (fs.existsSync(USER_MD_PATH)) {
+      return fs.readFileSync(USER_MD_PATH, 'utf8');
+    }
+  } catch (err) {
+    console.warn('Could not read USER.md:', err);
+  }
+  return '';
+}
+
+function readKundenAnfrageSkillFromDisk(): string {
+  try {
+    if (fs.existsSync(KUNDEN_ANFRAGE_SKILL_PATH)) {
+      return fs.readFileSync(KUNDEN_ANFRAGE_SKILL_PATH, 'utf8');
+    }
+  } catch (err) {
+    console.warn('Could not read kunden-anfrage SKILL.md:', err);
+  }
+  return '';
+}
+
+function computeVerifiedCalendarSlots(
+  rawEvents: any[],
+  calendarConnected: boolean
+): {
+  connected: boolean;
+  busySummaries: Array<{ summary: string; start: string; end: string }>;
+  freeSlots: string[];
+} {
+  if (!calendarConnected) {
+    return { connected: false, busySummaries: [], freeSlots: [] };
+  }
+
+  const events = Array.isArray(rawEvents) ? rawEvents : [];
+  const busyIntervals: Array<{ startMs: number; endMs: number; summary: string; startStr: string; endStr: string }> = [];
+
+  for (const ev of events) {
+    const startRaw = ev?.start?.dateTime || ev?.start?.date;
+    const endRaw = ev?.end?.dateTime || ev?.end?.date;
+    if (!startRaw) continue;
+    const isAllDay = !ev?.start?.dateTime && Boolean(ev?.start?.date);
+    const startMs = Date.parse(isAllDay ? `${startRaw}T00:00:00` : startRaw);
+    const endMs = endRaw
+      ? Date.parse(isAllDay ? `${endRaw}T00:00:00` : endRaw)
+      : startMs + (isAllDay ? 24 * 3600_000 : 3600_000);
+    if (!Number.isNaN(startMs) && !Number.isNaN(endMs) && endMs > startMs) {
+      busyIntervals.push({
+        startMs,
+        endMs,
+        summary: String(ev?.summary || 'Termin').slice(0, 80),
+        startStr: String(startRaw),
+        endStr: String(endRaw || ''),
+      });
+    }
+  }
+
+  const freeSlots: string[] = [];
+  const nowMs = Date.now() + 30 * 60_000; // at least 30 min from now
+
+  // Check next 5 business days in Europe/Berlin using candidate 30-min start windows
+  for (let dayOffset = 0; dayOffset < 8 && freeSlots.length < 6; dayOffset++) {
+    const probe = new Date(Date.now() + dayOffset * 86400_000);
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Europe/Berlin',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      weekday: 'short',
+    }).formatToParts(probe);
+    const getP = (t: string) => parts.find((p) => p.type === t)?.value || '';
+    const weekdayShort = getP('weekday');
+    if (weekdayShort === 'Sat' || weekdayShort === 'Sun') continue;
+
+    const dateStr = `${getP('year')}-${getP('month')}-${getP('day')}`;
+    const tzPart =
+      new Intl.DateTimeFormat('en-US', {
+        timeZone: 'Europe/Berlin',
+        timeZoneName: 'shortOffset',
+      })
+        .formatToParts(probe)
+        .find((p) => p.type === 'timeZoneName')?.value || 'GMT+01:00';
+    const offsetMatch = tzPart.match(/GMT([+-])(\d{1,2})(?::?(\d{2}))?/i);
+    const offsetStr = offsetMatch
+      ? `${offsetMatch[1]}${offsetMatch[2].padStart(2, '0')}:${(offsetMatch[3] || '00').padStart(2, '0')}`
+      : '+01:00';
+
+    const candidateHours = ['10:00', '11:30', '14:00', '15:30'];
+    for (const hhmm of candidateHours) {
+      if (freeSlots.length >= 6) break;
+      const slotStartMs = Date.parse(`${dateStr}T${hhmm}:00${offsetStr}`);
+      const slotEndMs = slotStartMs + 30 * 60_000;
+      if (Number.isNaN(slotStartMs) || slotStartMs < nowMs) continue;
+
+      const overlaps = busyIntervals.some(
+        (b) => slotStartMs < b.endMs && slotEndMs > b.startMs
+      );
+      if (!overlaps) {
+        const label = new Date(slotStartMs).toLocaleString('de-DE', {
+          timeZone: 'Europe/Berlin',
+          weekday: 'short',
+          day: '2-digit',
+          month: '2-digit',
+          hour: '2-digit',
+          minute: '2-digit',
+        });
+        freeSlots.push(`${label} Uhr`);
+      }
+    }
+  }
+
+  return {
+    connected: true,
+    busySummaries: busyIntervals.slice(0, 15).map((b) => ({
+      summary: b.summary,
+      start: b.startStr,
+      end: b.endStr,
+    })),
+    freeSlots,
+  };
+}
+
+function enforceWordLimit(text: string, maxWords = 120): string {
+  const words = String(text || '').trim().split(/\s+/).filter(Boolean);
+  if (words.length <= maxWords) return String(text || '').trim();
+  const sliced = words.slice(0, maxWords).join(' ');
+  const lastSentenceEnd = Math.max(sliced.lastIndexOf('.'), sliced.lastIndexOf('?'), sliced.lastIndexOf('!'));
+  if (lastSentenceEnd > Math.floor(sliced.length * 0.55)) {
+    return sliced.slice(0, lastSentenceEnd + 1).trim();
+  }
+  return sliced.replace(/[,;:\-]+$/, '').trim() + '.';
+}
+
+app.get('/api/skills/user-md', (_req, res) => {
+  const userMd = readUserMdFromDisk();
+  const skillMd = readKundenAnfrageSkillFromDisk();
+  return res.json({
+    userMd,
+    skillMd,
+    hasConfiguredOffers: hasActiveOffersInUserMd(userMd),
+  });
+});
+
+app.put('/api/skills/user-md', (req, res) => {
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const nextContent = typeof body.userMd === 'string' ? body.userMd : '';
+    if (!nextContent.trim()) {
+      return res.status(400).json({ error: 'USER.md darf nicht leer sein.' });
+    }
+    if (nextContent.length > 50000) {
+      return res.status(400).json({ error: 'USER.md ist zu lang (max. 50.000 Zeichen).' });
+    }
+    const normalized = nextContent.trimEnd() + '\n';
+    fs.writeFileSync(USER_MD_PATH, normalized, 'utf8');
+    return res.json({
+      ok: true,
+      userMd: normalized,
+      hasConfiguredOffers: hasActiveOffersInUserMd(normalized),
+    });
+  } catch (err: any) {
+    console.error('Failed to save USER.md:', err);
+    return res.status(500).json({ error: err?.message || 'USER.md konnte nicht gespeichert werden.' });
+  }
+});
+
+app.post('/api/gemini/kunden-anfrage', async (req, res) => {
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const inquiryText = String(body.inquiryText || '').trim();
+    const senderName = String(body.senderName || '').trim();
+    const senderEmail = String(body.senderEmail || '').trim();
+    const subject = String(body.subject || '').trim();
+    const clarificationAnswer = String(body.clarificationAnswer || '').trim();
+    const previousDraft = String(body.previousDraft || '').trim();
+    const changeInstruction = String(body.changeInstruction || '').trim();
+
+    if (!inquiryText) {
+      return res.status(400).json({ error: 'Text der Kundenanfrage wird benötigt.' });
+    }
+
+    const diskUserMd = readUserMdFromDisk();
+    const effectiveUserMd =
+      typeof body.userMd === 'string' && body.userMd.trim() ? body.userMd : diskUserMd;
+    const activeUserMd = stripMarkdownHtmlComments(effectiveUserMd);
+    const hasOffers = hasActiveOffersInUserMd(effectiveUserMd);
+
+    const calendarConnected = Boolean(body.calendarConnected);
+    const calendarAvailability = computeVerifiedCalendarSlots(
+      Array.isArray(body.calendarEvents) ? body.calendarEvents : [],
+      calendarConnected
+    );
+
+    const systemInstruction = `
+Du führst den Skill "kunden-anfrage" exakt und kompromisslos nach seinen Regeln aus.
+
+ABLAUF:
+1. Lies USER.md (unten übergeben) und zieh dir daraus Angebot und Preise.
+2. Ordne die Kundenanfrage einem konkreten Angebot aus USER.md zu.
+   - Passt KEIN Angebot oder fehlt der gefragte Preis in USER.md (und es liegt keine Klärung durch den Nutzer vor): Markiere "status" zwingend als "unklar" und stelle eine kurze, präzise Rückfrage an den Nutzer in "clarificationQuestion".
+3. Wenn Angebot (und ggf. Preis) eindeutig in USER.md oder in der Nutzer-Klärung stehen (oder nur reine Verfügbarkeit/Termin abgestimmt wird und Angebot klar ist), setze "status" auf "draft_ready" und schreibe den Entwurf ("draft"):
+   - MAXIMAL 120 Wörter (besser 65–105 Wörter).
+   - Konsequent Du-Form (z.B. "du", "dir", "dein").
+   - KEINE Floskeln (verboten: "Vielen Dank für deine Nachricht", "Ich hoffe es geht dir gut", "Gerne stehe ich dir zur Verfügung", "Zögere nicht", "Freue mich auf deine Rückmeldung").
+   - Strikte Reihenfolge im Entwurf:
+     1) Konkrete Antwort zuerst (direkt Angebot/Preis/Machbarkeit nennen)
+     2) Eine kurze, gezielte Rückfrage zum Projekt/Anliegen
+     3) Ein konkreter Terminvorschlag
+
+HARTE REGELN (NIEMALS VERLETZEN):
+- NIEMALS selbst senden. Immer nur als Entwurf liefern.
+- NIE einen Preis erfinden. Steht ein Preis nicht wortwörtlich in USER.md (oder in der Nutzer-Antwort), darf im Entwurf KEIN Preis genannt werden — stattdessen "status": "unklar" und in "clarificationQuestion" nachfragen!
+- KEINE Zusagen zu Terminen, die nicht im Kalender stehen!
+  ${
+    calendarAvailability.connected
+      ? `Kalender ist verbunden. Verifizierte freie Terminfenster: ${JSON.stringify(calendarAvailability.freeSlots)}. Bestehende blockierte Termine: ${JSON.stringify(calendarAvailability.busySummaries.slice(0, 10))}. Schlage als Terminvorschlag AUSSCHLIESSLICH einen der verifizierten freien Slots aus dieser Liste vor und sage niemals einen anderen Zeitpunkt zu.`
+      : `WICHTIG: Es ist aktuell KEIN Kalender verbunden (calendarConnected = false). Darum darfst du im Entwurf KEIN konkretes Datum und KEINE konkrete Uhrzeit als freien Termin zusagen! Frage den Kunden stattdessen offen nach 1–2 passenden Zeitfenstern für ihn, und erwähne in "clarificationQuestion" (falls relevant) oder Hinweis, dass der Kalender noch nicht verbunden ist.`
+  }
+`.trim();
+
+    const userPrompt = `
+=== USER.md (Bereinigt von Kommentaren) ===
+${activeUserMd || '(Leer — keine aktiven Angebote/Preise eingetragen)'}
+
+=== EINGEHENDE KUNDENANFRAGE ===
+Absender: ${senderName || 'Unbekannt'}${senderEmail ? ` <${senderEmail}>` : ''}
+Betreff: ${subject || '(Kein Betreff)'}
+Nachricht:
+${inquiryText.slice(0, 3000)}
+
+${clarificationAnswer ? `=== KLÄRUNG / VORGABE VOM NUTZER ===\n${clarificationAnswer}` : ''}
+${previousDraft && changeInstruction ? `=== BISHERIGER ENTWURF ===\n${previousDraft}\n\n=== ÄNDERUNGSWUNSCH VOM NUTZER ===\n${changeInstruction}` : ''}
+`.trim();
+
+    const skillConfig = {
+      systemInstruction,
+      responseMimeType: 'application/json',
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          status: { type: Type.STRING, description: "'draft_ready' oder 'unklar'" },
+          matchedOffer: { type: Type.STRING, description: 'Name des zugeordneten Angebots aus USER.md oder leer' },
+          clarificationQuestion: { type: Type.STRING, description: 'Rückfrage an den Nutzer falls unklar oder Preis fehlt' },
+          draft: { type: Type.STRING, description: 'Der fertige Antwortentwurf (max. 120 Wörter, Du-Form, keine Floskeln)' },
+          proposedSlot: { type: Type.STRING, description: 'Der konkret vorgeschlagene freie Kalenderslot oder leer' },
+        },
+        required: ['status', 'matchedOffer', 'clarificationQuestion', 'draft', 'proposedSlot'],
+      },
+      maxOutputTokens: 900,
+    };
+
+    const response = await generateWithModelFallback(
+      [
+        { model: 'gemini-4-hydrogen', config: { ...skillConfig, thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } },
+        { model: 'gemini-3.1-flash-lite', config: { ...skillConfig, thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } },
+      ],
+      [{ role: 'user', parts: [{ text: userPrompt }] }],
+      18000,
+      true
+    );
+
+    const parsed = safeParseJson<{
+      status?: string;
+      matchedOffer?: string;
+      clarificationQuestion?: string;
+      draft?: string;
+      proposedSlot?: string;
+    }>(response.text, {});
+
+    const asksPriceOrOffer = /\b(?:preis|kostet|kosten|budget|honorar|stundensatz|paket|angebot|zusammenarbeit|verfügbar|verfügbarkeit)\b/i.test(
+      `${subject} ${inquiryText}`
+    );
+
+    let finalStatus: 'draft_ready' | 'unklar' =
+      parsed.status === 'draft_ready' ? 'draft_ready' : 'unklar';
+    let finalClarification = String(parsed.clarificationQuestion || '').trim() || null;
+
+    if (!hasOffers && !clarificationAnswer && asksPriceOrOffer) {
+      finalStatus = 'unklar';
+      if (!finalClarification) {
+        finalClarification =
+          'In USER.md sind noch keine Angebote und Preise hinterlegt. Welches Angebot und welchen Preis soll ich für diese Anfrage nennen?';
+      }
+    }
+
+    const boundedDraft = finalStatus === 'draft_ready'
+      ? enforceWordLimit(parsed.draft || '', 120)
+      : enforceWordLimit(parsed.draft || '', 120);
+    const wordCount = boundedDraft ? boundedDraft.split(/\s+/).filter(Boolean).length : 0;
+
+    return res.json({
+      status: finalStatus,
+      matchedOffer: String(parsed.matchedOffer || '').trim() || null,
+      clarificationQuestion: finalClarification,
+      draft: boundedDraft,
+      wordCount,
+      proposedSlot: calendarAvailability.connected
+        ? String(parsed.proposedSlot || '').trim() || null
+        : null,
+      footer: 'Senden? ja / ändern / verwerfen',
+      calendarChecked: calendarAvailability.connected,
+      usedUserMd: hasOffers,
+      availableSlots: calendarAvailability.freeSlots,
+    });
+  } catch (error: any) {
+    console.error('kunden-anfrage skill error:', error);
+    return res.status(500).json({
+      error: error?.message || 'Kundenanfrage konnte nicht verarbeitet werden.',
+    });
+  }
+});
+
+// 3. Autonomous Email Triage & Auto-Drafting Engine with Discord Alarm Watchdog & kunden-anfrage Skill
 app.post('/api/gemini/triage-emails', async (req, res) => {
   try {
     const body = req.body && typeof req.body === 'object' ? req.body : {};
     const emails = Array.isArray(body.emails) ? body.emails : [];
     const userPreferences = Array.isArray(body.userPreferences) ? body.userPreferences : [];
     const autoDiscordAlert = body.autoDiscordAlert !== false;
+    const diskUserMd = readUserMdFromDisk();
+    const effectiveUserMd =
+      typeof body.userMd === 'string' && body.userMd.trim() ? body.userMd : diskUserMd;
+    const activeUserMd = stripMarkdownHtmlComments(effectiveUserMd);
+    const hasOffers = hasActiveOffersInUserMd(effectiveUserMd);
+    const calendarConnected = Boolean(body.calendarConnected);
+    const calendarAvailability = computeVerifiedCalendarSlots(
+      Array.isArray(body.calendarEvents) ? body.calendarEvents : [],
+      calendarConnected
+    );
 
     if (emails.length === 0) {
       return res.json({ triaged: [] });
@@ -2046,12 +4044,25 @@ Analysiere die eingehenden E-Mails des Nutzers.
 Kombiniere die Analyse mit den gelernten Vorlieben des Nutzers:
 ${JSON.stringify(userPreferences.slice(0, 20), null, 2)}
 
+SKILL "kunden-anfrage" (FÜR ANFRAGEN NACH PREIS, VERFÜGBARKEIT ODER ZUSAMMENARBEIT):
+Aktive USER.md (Angebote & Preise):
+${activeUserMd || '(Keine Angebote/Preise in USER.md eingetragen)'}
+Kalender-Status: ${
+      calendarAvailability.connected
+        ? `Verbunden. Verifizierte freie Slots: ${JSON.stringify(calendarAvailability.freeSlots)}`
+        : 'Nicht verbunden — KEINE konkreten Termine/Uhrzeiten zusagen!'
+    }
+
 Für jede E-Mail:
 1. Bestimme die Kategorie: 'urgent', 'action_needed', 'fyi', 'newsletter', 'spam'.
 2. UrgencyScore von 1 (völlig belanglos) bis 10 (höchste Alarmstufe, Notfall, Ausfall, Deadline).
 3. 'isEmergency': Setze true, wenn Notfall, dringende persönliche Frage, Serverausfall oder kritische Frist vorliegt.
 4. Verfasse eine prägnante 1-2 Satz deutsche Zusammenfassung ('summary').
-5. Formuliere einen professionellen, sofort sendebereiten Antwortentwurf ('suggestedReply').
+5. Prüfe, ob es sich um eine Kundenanfrage (fragt nach Preis, Verfügbarkeit, Angebot oder Zusammenarbeit) handelt -> 'isCustomerInquiry': true/false.
+   - Falls 'isCustomerInquiry' == true, wende für 'suggestedReply' STRICT den Skill "kunden-anfrage" an:
+     * Ordne die Anfrage einem Angebot aus USER.md zu ('matchedOffer'). Passt keines oder fehlt der Preis in USER.md -> 'inquiryStatus': 'unklar', erfinde NIEMALS einen Preis und formuliere eine kurze Rückfrage an den Nutzer in 'clarificationQuestion'.
+     * Falls Angebot & Preis in USER.md klar sind -> 'inquiryStatus': 'draft_ready'. Schreibe 'suggestedReply' in max. 120 Wörtern, Du-Form, ohne Floskeln: konkrete Antwort zuerst, dann eine Rückfrage, dann ein Terminvorschlag (nur aus den verifizierten freien Kalenderslots, falls Kalender verbunden; sonst nach passenden Zeiten fragen).
+   - Falls 'isCustomerInquiry' == false -> 'inquiryStatus': 'not_inquiry' und normaler professioneller Entwurf in 'suggestedReply'.
 6. Identifiziere, ob ein Termin vorgeschlagen wird ('meetingDetected').
 7. Definiere ein konkretes Action-Item ('actionItem').
 `.trim();
@@ -2071,6 +4082,11 @@ Für jede E-Mail:
                 category: { type: Type.STRING },
                 urgencyScore: { type: Type.INTEGER, description: '1 bis 10' },
                 isEmergency: { type: Type.BOOLEAN, description: 'true bei Notfall, Serverausfall, dringender Frist' },
+                isCustomerInquiry: { type: Type.BOOLEAN, description: 'true bei Anfrage nach Preis, Verfügbarkeit oder Zusammenarbeit' },
+                inquiryStatus: { type: Type.STRING, description: "'draft_ready', 'unklar' oder 'not_inquiry'" },
+                matchedOffer: { type: Type.STRING },
+                clarificationQuestion: { type: Type.STRING },
+                proposedSlot: { type: Type.STRING },
                 summary: { type: Type.STRING },
                 actionItem: { type: Type.STRING },
                 suggestedReply: { type: Type.STRING },
@@ -2096,7 +4112,7 @@ Für jede E-Mail:
       id: e?.id,
       from: e?.from || e?.senderName || '',
       subject: e?.subject || '(Kein Betreff)',
-      snippet: String(e?.snippet || e?.bodyText || '').slice(0, 320),
+      snippet: String(e?.snippet || e?.bodyText || '').slice(0, 420),
     }));
 
     const response = await generateWithModelFallback(
@@ -2120,13 +4136,34 @@ Für jede E-Mail:
           ],
         },
       ],
-      12000,
+      14000,
       true,
       1300
     );
 
     const parsed = safeParseJson<{ triaged?: any[] }>(response.text, { triaged: [] });
     const triagedItems = Array.isArray(parsed.triaged) ? parsed.triaged : [];
+
+    for (const item of triagedItems) {
+      if (item.isCustomerInquiry) {
+        if (!hasOffers && (!item.inquiryStatus || item.inquiryStatus === 'draft_ready')) {
+          const orig = emails.find((e: any) => e.id === item.id);
+          const origTxt = `${orig?.subject || ''} ${orig?.snippet || ''}`;
+          if (/\b(?:preis|kost|budget|honorar|angebot)\b/i.test(origTxt)) {
+            item.inquiryStatus = 'unklar';
+            item.clarificationQuestion =
+              item.clarificationQuestion ||
+              'In USER.md fehlt noch dein Angebot bzw. Preis dazu. Welchen Preis soll ich nennen?';
+          }
+        }
+        if (item.suggestedReply) {
+          item.suggestedReply = enforceWordLimit(item.suggestedReply, 120);
+        }
+        if (!calendarAvailability.connected) {
+          item.proposedSlot = '';
+        }
+      }
+    }
 
     // Non-blocking parallel Discord alert dispatch for critical emails
     if (autoDiscordAlert && DISCORD_WEBHOOK_URL) {
@@ -2552,7 +4589,7 @@ app.post('/api/gemini/tts', async (req, res) => {
       return res.status(400).json({ error: 'Text is required' });
     }
 
-    const result = await synthesizeFastTts(text, voice, style, 4000);
+    const result = await synthesizeFastTts(text, voice, style, 2400);
     if (result) {
       return res.json({
         audioBase64: result.audioBase64,
@@ -2972,6 +5009,384 @@ Return JSON with:
   }
 });
 
+// 5. Live Web & URL Context & Workspace Document Research Endpoint
+app.post('/api/gemini/research', async (req, res) => {
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const query = typeof body.query === 'string' ? body.query.trim() : '';
+    const rawUrl = typeof body.url === 'string' ? body.url.trim() : '';
+    const documentText = typeof body.documentText === 'string' ? body.documentText.trim() : '';
+    const documentTitle = typeof body.documentTitle === 'string' ? body.documentTitle.trim() : '';
+
+    if (!query && !rawUrl && !documentText) {
+      return res.status(400).json({ error: 'Suchanfrage, URL oder Dokumentinhalt erforderlich.' });
+    }
+
+    // Mode A: Local/Workspace document text (Google Docs / Slides)
+    if (documentText) {
+      const docConfig = {
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            summary: { type: Type.STRING },
+            keyPoints: { type: Type.ARRAY, items: { type: Type.STRING } },
+            suggestedTasks: { type: Type.ARRAY, items: { type: Type.STRING } },
+          },
+          required: ['summary', 'keyPoints', 'suggestedTasks'],
+        },
+        maxOutputTokens: 900,
+      };
+
+      const docPrompt = `Analysiere folgendes Google Workspace Dokument präzise auf Deutsch (ohne Markdown oder Emojis).
+Dokumenttitel: ${documentTitle || 'Dokument'}
+Nutzerwunsch: ${query || 'Kernaussagen, offene To-Dos und wichtigste Punkte zusammenfassen'}
+Inhalt:
+${documentText.slice(0, 13000)}`;
+
+      const response = await generateWithModelFallback(
+        [
+          { model: 'gemini-3.1-flash-lite', config: docConfig },
+          { model: 'gemini-4-hydrogen', config: { ...docConfig, thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } },
+        ],
+        [{ role: 'user', parts: [{ text: docPrompt }] }],
+        16000,
+        true
+      );
+
+      const parsed = safeParseJson<{
+        summary?: string;
+        keyPoints?: string[];
+        suggestedTasks?: string[];
+      }>(response.text || '', {});
+
+      return res.json({
+        summary: parsed.summary || 'Dokumentanalyse abgeschlossen.',
+        keyPoints: Array.isArray(parsed.keyPoints) ? parsed.keyPoints.slice(0, 7) : [],
+        suggestedTasks: Array.isArray(parsed.suggestedTasks) ? parsed.suggestedTasks.slice(0, 5) : [],
+        sources: [],
+      });
+    }
+
+    // Mode B: Grounded Web Search + optional URL Context (no responseSchema when using built-in tools)
+    const detectedUrlMatch = (rawUrl || query).match(/https?:\/\/[^\s"'<>]+/i);
+    const targetUrl = rawUrl || (detectedUrlMatch ? detectedUrlMatch[0] : '');
+    const cleanTopic = query || (targetUrl ? `Analysiere und fasse die Webseite ${targetUrl} strukturiert zusammen.` : '');
+
+    const todayStr = new Date().toLocaleDateString('de-DE', {
+      timeZone: 'Europe/Berlin',
+      dateStyle: 'full',
+    });
+
+    const toolsList: any[] = targetUrl
+      ? [{ urlContext: {} }, { googleSearch: {} }]
+      : [{ googleSearch: {} }];
+
+    const researchPrompt = `Heute ist ${todayStr}.
+Recherchiere sachlich und präzise auf Deutsch zu folgender Anfrage${targetUrl ? ` unter Berücksichtigung der URL ${targetUrl}` : ''}:
+"${cleanTopic}"
+
+Antworte ausschließlich als valides JSON ohne Markdown-Fences im Format:
+{"summary":"klare Zusammenfassung in 3-5 Sätzen","keyPoints":["Fakt 1","Fakt 2","Fakt 3","Fakt 4"],"suggestedTasks":["Konkreter nächster Schritt 1","Konkreter nächster Schritt 2"]}`;
+
+    try {
+      const response = await generateWithModelFallback(
+        [
+          {
+            model: 'gemini-4-hydrogen',
+            config: {
+              tools: toolsList,
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+              maxOutputTokens: 1100,
+            },
+          },
+          {
+            model: 'gemini-3.1-flash-lite',
+            config: {
+              tools: toolsList,
+              maxOutputTokens: 1000,
+            },
+          },
+        ],
+        [{ role: 'user', parts: [{ text: researchPrompt }] }],
+        15000,
+        true
+      );
+
+      const rawText = (response.text || '').trim();
+      const parsed = safeParseJson<{
+        summary?: string;
+        keyPoints?: string[];
+        suggestedTasks?: string[];
+      }>(rawText, {
+        summary: rawText || 'Recherche abgeschlossen.',
+        keyPoints: [],
+        suggestedTasks: [],
+      });
+
+      const groundingChunks =
+        response?.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
+      const sources: Array<{ title: string; uri: string }> = [];
+      const seenUris = new Set<string>();
+
+      if (targetUrl) {
+        seenUris.add(targetUrl);
+        sources.push({ title: targetUrl.replace(/^https?:\/\//i, '').slice(0, 64), uri: targetUrl });
+      }
+      for (const ch of groundingChunks) {
+        const uri = ch?.web?.uri;
+        if (uri && !seenUris.has(uri)) {
+          seenUris.add(uri);
+          sources.push({
+            title: String(ch?.web?.title || uri).slice(0, 80),
+            uri,
+          });
+        }
+      }
+
+      return res.json({
+        summary: parsed.summary || rawText || 'Recherche abgeschlossen.',
+        keyPoints: Array.isArray(parsed.keyPoints) ? parsed.keyPoints.slice(0, 7) : [],
+        suggestedTasks: Array.isArray(parsed.suggestedTasks) ? parsed.suggestedTasks.slice(0, 5) : [],
+        sources: sources.slice(0, 6),
+      });
+    } catch {
+      // Resilient Live Evidence fallback when grounded Gemini tools are busy
+      const { items } = await fetchLiveWebEvidence({
+        message: cleanTopic,
+        compactHistory: [],
+        berlinTimeStr: todayStr,
+      });
+      const fallbackText = buildDirectLiveFallbackResponse(items) || 'Keine Live-Treffer gefunden.';
+      return res.json({
+        summary: fallbackText,
+        keyPoints: items.slice(0, 5).map((it) => `${it.title}: ${it.snippet.slice(0, 160)}`),
+        suggestedTasks: [],
+        sources: items.slice(0, 6).map((it) => ({ title: it.title, uri: it.url })),
+      });
+    }
+  } catch (err: any) {
+    console.error('Research endpoint error:', err);
+    return res.status(500).json({ error: err?.message || 'Recherche fehlgeschlagen.' });
+  }
+});
+
+// 6. Executive Daily Briefing (Live Weather + Calendar + Emails + Tasks)
+app.post('/api/gemini/briefing', async (req, res) => {
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const weatherCity =
+      typeof body.weatherCity === 'string' && body.weatherCity.trim()
+        ? body.weatherCity.trim()
+        : 'Berlin';
+    const emails = Array.isArray(body.emails) ? body.emails.slice(0, 10) : [];
+    const events = Array.isArray(body.events) ? body.events.slice(0, 10) : [];
+    const tasks = Array.isArray(body.tasks) ? body.tasks.slice(0, 12) : [];
+    const userName = typeof body.userName === 'string' && body.userName.trim() ? body.userName.trim() : 'Chef';
+
+    const now = new Date();
+    const berlinTimeStr = now.toLocaleString('de-DE', {
+      timeZone: 'Europe/Berlin',
+      weekday: 'long',
+      year: 'numeric',
+      month: 'long',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+
+    const weatherPromise = fetchOpenMeteoWeather(weatherCity).catch(() => [] as LiveEvidenceItem[]);
+
+    const briefingConfig = {
+      responseMimeType: 'application/json',
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          greeting: { type: Type.STRING },
+          weatherSummary: { type: Type.STRING },
+          scheduleSummary: { type: Type.STRING },
+          priorities: { type: Type.ARRAY, items: { type: Type.STRING } },
+          speechSummary: { type: Type.STRING },
+        },
+        required: ['greeting', 'weatherSummary', 'scheduleSummary', 'priorities', 'speechSummary'],
+      },
+      maxOutputTokens: 750,
+    };
+
+    const weatherItems = await weatherPromise;
+    const weatherLine = weatherItems[0]?.snippet || `Keine aktuellen Wetterdaten für ${weatherCity} verfügbar.`;
+
+    const promptText = `Erstelle ein präzises deutsches Tages-Briefing für ${userName}.
+Aktuelle Zeit: ${berlinTimeStr}
+Live-Wetter (${weatherCity}): ${weatherLine}
+Termine: ${JSON.stringify(events)}
+E-Mails: ${JSON.stringify(emails)}
+Offene Aufgaben: ${JSON.stringify(tasks)}
+
+Regeln:
+- Kein Markdown, keine Emojis, keine erfundenen Fakten.
+- Gib maximal 4 konkrete Top-Prioritäten zurück.
+- speechSummary soll max. 3 knackige Sätze zum Vorlesen enthalten.`;
+
+    const response = await generateWithModelFallback(
+      [
+        { model: 'gemini-3.1-flash-lite', config: briefingConfig },
+        { model: 'gemini-4-hydrogen', config: { ...briefingConfig, thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } },
+      ],
+      [{ role: 'user', parts: [{ text: promptText }] }],
+      14000,
+      true
+    );
+
+    const parsed = safeParseJson<{
+      greeting?: string;
+      weatherSummary?: string;
+      scheduleSummary?: string;
+      priorities?: string[];
+      speechSummary?: string;
+    }>(response.text || '', {});
+
+    return res.json({
+      generatedAt: now.toISOString(),
+      city: weatherCity,
+      rawWeather: weatherLine,
+      greeting: parsed.greeting || `Guten Tag, ${userName}.`,
+      weatherSummary: parsed.weatherSummary || weatherLine,
+      scheduleSummary:
+        parsed.scheduleSummary ||
+        (events.length > 0
+          ? `${events.length} anstehende Termine im Kalender.`
+          : 'Heute stehen keine blockierten Termine im Kalender.'),
+      priorities: Array.isArray(parsed.priorities) ? parsed.priorities.slice(0, 4) : [],
+      speechSummary:
+        parsed.speechSummary ||
+        `Guten Tag ${userName}. ${weatherLine} Du hast ${events.length} Termine und ${tasks.length} offene Aufgaben.`,
+    });
+  } catch (err: any) {
+    console.error('Briefing endpoint error:', err);
+    return res.status(500).json({ error: err?.message || 'Tages-Briefing konnte nicht erstellt werden.' });
+  }
+});
+
+// 7. Smart Task Breakdown & Natural-Language Calendar Event Parser
+app.post('/api/gemini/task-assist', async (req, res) => {
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const mode = body.mode === 'parse_event' ? 'parse_event' : 'breakdown';
+
+    if (mode === 'breakdown') {
+      const title = typeof body.title === 'string' ? body.title.trim() : '';
+      if (!title) return res.status(400).json({ error: 'Aufgabentitel fehlt.' });
+
+      const cfg = {
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            subtasks: { type: Type.ARRAY, items: { type: Type.STRING } },
+          },
+          required: ['subtasks'],
+        },
+        maxOutputTokens: 350,
+      };
+
+      const response = await generateWithModelFallback(
+        [
+          { model: 'gemini-3.1-flash-lite', config: cfg },
+          { model: 'gemini-4-hydrogen', config: { ...cfg, thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } } },
+        ],
+        [
+          {
+            role: 'user',
+            parts: [
+              {
+                text: `Zerlege die Aufgabe "${title}"${body.notes ? ` (Notiz: ${body.notes})` : ''} in 3 bis 5 kurze, direkt umsetzbare Teilschritte auf Deutsch.`,
+              },
+            ],
+          },
+        ],
+        10000,
+        true
+      );
+
+      const parsed = safeParseJson<{ subtasks?: string[] }>(response.text || '', { subtasks: [] });
+      return res.json({
+        subtasks: Array.isArray(parsed.subtasks)
+          ? parsed.subtasks.map((s) => String(s).trim()).filter(Boolean).slice(0, 5)
+          : [],
+      });
+    }
+
+    // Natural-language event parser
+    const rawText = typeof body.text === 'string' ? body.text.trim() : '';
+    if (!rawText) return res.status(400).json({ error: 'Terminbeschreibung fehlt.' });
+
+    const nowBerlin = new Date().toLocaleString('sv-SE', { timeZone: 'Europe/Berlin' }).replace(' ', 'T');
+    const eventCfg = {
+      responseMimeType: 'application/json',
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          summary: { type: Type.STRING },
+          date: { type: Type.STRING, description: 'YYYY-MM-DD' },
+          startTime: { type: Type.STRING, description: 'HH:MM' },
+          endTime: { type: Type.STRING, description: 'HH:MM' },
+          location: { type: Type.STRING },
+          description: { type: Type.STRING },
+        },
+        required: ['summary', 'date', 'startTime', 'endTime'],
+      },
+      maxOutputTokens: 350,
+    };
+
+    const response = await generateWithModelFallback(
+      [
+        { model: 'gemini-3.1-flash-lite', config: eventCfg },
+        { model: 'gemini-4-hydrogen', config: { ...eventCfg, thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } } },
+      ],
+      [
+        {
+          role: 'user',
+          parts: [
+            {
+              text: `Aktuelle Zeit in Berlin: ${nowBerlin}.
+Extrahiere Datum (YYYY-MM-DD), Beginn (HH:MM), Ende (HH:MM, Standard +60 Min falls nicht genannt), Titel (summary), Ort und Notiz aus: "${rawText}".`,
+            },
+          ],
+        },
+      ],
+      10000,
+      true
+    );
+
+    const parsed = safeParseJson<{
+      summary?: string;
+      date?: string;
+      startTime?: string;
+      endTime?: string;
+      location?: string;
+      description?: string;
+    }>(response.text || '', {});
+
+    const eventPayload = {
+      summary: parsed.summary || rawText.slice(0, 60),
+      date: parsed.date || nowBerlin.slice(0, 10),
+      startTime: parsed.startTime || '14:00',
+      endTime: parsed.endTime || '15:00',
+      location: parsed.location || '',
+      description: parsed.description || '',
+    };
+
+    return res.json({
+      event: eventPayload,
+      ...eventPayload,
+    });
+  } catch (err: any) {
+    console.error('Task assist endpoint error:', err);
+    return res.status(500).json({ error: err?.message || 'KI-Unterstützung fehlgeschlagen.' });
+  }
+});
+
 app.get('/api/health', (_req, res) => {
   res.json({ ok: true });
 });
@@ -2990,8 +5405,12 @@ app.use((err: any, req: express.Request, res: express.Response, next: express.Ne
 
 // Serve frontend with Vite in dev, static files in production
 async function startServer() {
-  const listenPort = process.env.NODE_ENV === 'production' ? Number(process.env.PORT) || port : port;
+  const listenPort =
+    process.env.NODE_ENV === 'production' && Number.isFinite(Number(process.env.PORT)) && Number(process.env.PORT) > 0
+      ? Number(process.env.PORT)
+      : port;
   const httpServer = http.createServer(app);
+  let viteServerInstance: any = null;
 
   // Serve MediaPipe HandLandmarker WASM files locally so hand gesture tracking never fails due to CDN/CORS
   app.use(
@@ -3002,13 +5421,17 @@ async function startServer() {
   if (process.env.NODE_ENV !== 'production') {
     const viteReadyPromise = (async () => {
       const { createServer: createViteServer } = await import('vite');
-      return createViteServer({
+      const instance = await createViteServer({
         server: {
           middlewareMode: true,
-          hmr: process.env.DISABLE_HMR === 'true' ? false : { server: httpServer },
+          hmr: false,
+          ws: false,
+          watch: null,
         },
         appType: 'spa',
       });
+      viteServerInstance = instance;
+      return instance;
     })();
 
     viteReadyPromise.catch((err) => {
@@ -3031,6 +5454,7 @@ async function startServer() {
   }
 
   const liveTranscribeWss = new WebSocketServer({ noServer: true });
+  const liveVoiceWss = new WebSocketServer({ noServer: true });
 
   httpServer.on('upgrade', (request, socket, head) => {
     const urlPath = (request.url || '').split('?')[0];
@@ -3038,6 +5462,12 @@ async function startServer() {
       liveTranscribeWss.handleUpgrade(request, socket, head, (ws) => {
         liveTranscribeWss.emit('connection', ws, request);
       });
+    } else if (urlPath === '/ws/live-voice') {
+      liveVoiceWss.handleUpgrade(request, socket, head, (ws) => {
+        liveVoiceWss.emit('connection', ws, request);
+      });
+    } else {
+      socket.destroy();
     }
   });
 
@@ -3222,9 +5652,467 @@ async function startServer() {
     }
   });
 
-  httpServer.listen(listenPort, '0.0.0.0', () => {
-    console.log(`J.A.R.V.I.S. Server active on http://0.0.0.0:${listenPort}`);
+  liveVoiceWss.on('connection', (clientWs: WebSocket) => {
+    let session: any = null;
+    let isClosed = false;
+    let hasStarted = false;
+    const pendingInputs: Array<
+      | { kind: 'audio'; data: string }
+      | { kind: 'video'; data: string }
+      | { kind: 'text'; text: string }
+      | { kind: 'audioStreamEnd' }
+    > = [];
+    let autoStartTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const safeSendClient = (payload: Record<string, any>) => {
+      if (!isClosed && clientWs.readyState === WebSocket.OPEN) {
+        try {
+          clientWs.send(JSON.stringify(payload));
+        } catch {
+          // Ignore send errors on closing socket
+        }
+      }
+    };
+
+    const closeSession = () => {
+      if (isClosed) return;
+      isClosed = true;
+      if (autoStartTimer) {
+        clearTimeout(autoStartTimer);
+        autoStartTimer = undefined;
+      }
+      pendingInputs.length = 0;
+      if (session) {
+        try {
+          session.close();
+        } catch {
+          // Ignore close errors
+        }
+        session = null;
+      }
+    };
+
+    const dispatchInputToSession = (
+      liveSession: any,
+      item: (typeof pendingInputs)[number]
+    ) => {
+      if (item.kind === 'audio') {
+        liveSession.sendRealtimeInput({
+          audio: { data: item.data, mimeType: 'audio/pcm;rate=16000' },
+        });
+      } else if (item.kind === 'video') {
+        liveSession.sendRealtimeInput({
+          video: { data: item.data, mimeType: 'image/jpeg' },
+        });
+      } else if (item.kind === 'text') {
+        liveSession.sendRealtimeInput({ text: item.text });
+      } else if (item.kind === 'audioStreamEnd') {
+        liveSession.sendRealtimeInput({ audioStreamEnd: true });
+      }
+    };
+
+    const startLiveVoiceSession = async (initMsg: Record<string, any> = {}) => {
+      if (hasStarted || isClosed) return;
+      hasStarted = true;
+      if (autoStartTimer) {
+        clearTimeout(autoStartTimer);
+        autoStartTimer = undefined;
+      }
+
+      if (getActiveModelCooldown('gemini-3.8-live')) {
+        safeSendClient({
+          type: 'error',
+          message: 'Live-Sprachgespräch pausiert vorübergehend wegen Auslastung. Bitte in Kürze erneut versuchen.',
+        });
+        closeSession();
+        if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
+        return;
+      }
+
+      const personality = normalizeServerPersonality(initMsg.personality);
+      const memories = sanitizeServerMemories(initMsg.memories);
+      const workspaceContext =
+        initMsg.workspaceContext && typeof initMsg.workspaceContext === 'object'
+          ? initMsg.workspaceContext
+          : {};
+      const activeWebsiteContext =
+        initMsg.activeWebsiteContext && typeof initMsg.activeWebsiteContext === 'object'
+          ? initMsg.activeWebsiteContext
+          : null;
+      const defaultName = personality.formality === 'du' ? 'Chef' : 'Sie';
+      const userName =
+        typeof initMsg.userName === 'string' && initMsg.userName.trim()
+          ? initMsg.userName.trim()
+          : defaultName;
+      const voiceName =
+        typeof initMsg.voiceName === 'string' && ALLOWED_TTS_VOICES.has(initMsg.voiceName)
+          ? initMsg.voiceName
+          : 'Charon';
+
+      const berlinTimeStr = new Date().toLocaleString('de-DE', {
+        timeZone: 'Europe/Berlin',
+        weekday: 'long',
+        year: 'numeric',
+        month: 'long',
+        day: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+      });
+
+      const recentHistory = Array.isArray(initMsg.history)
+        ? initMsg.history
+            .slice(-6)
+            .map((h: any) => `${h?.role === 'user' ? 'Nutzer' : 'Jarvis'}: ${String(h?.text || h?.content || '').slice(0, 260)}`)
+            .filter(Boolean)
+        : [];
+
+      const basePrompt = buildPersonalitySystemPrompt({
+        personality,
+        memories,
+        workspaceContext,
+        activeWebsiteContext,
+        userName,
+        berlinTimeStr,
+      });
+
+      const historyBlock = recentHistory.length
+        ? `\nLetzter Gesprächskontext zur nahtlosen Fortführung:\n${recentHistory.join('\n')}`
+        : '';
+
+      const systemInstruction = `${basePrompt}
+
+LIVE-SPRACHGESPRÄCH (ECHTZEIT-MODUS):
+- Du befindest dich in einem direkten, natürlichen Echtzeit-Sprachgespräch auf Deutsch.
+- Antworte flüssig, lebendig und direkt zum Sprechen formuliert — ohne Markdown, ohne Listen-Sternchen, ohne Emojis und ohne Meta-Kommentare.
+- Halte Antworten im Gespräch angenehm kompakt, sofern der Nutzer nicht ausdrücklich eine ausführliche Erklärung wünscht.
+- Wenn du unterbrochen wirst, brich sofort ab und geh direkt auf die neue Aussage ein.
+- VOLLE KAMERA- & BILDSCHIRMSICHT: Du erhältst im Live-Gespräch kontinuierlich Video-Frames von der Kamera und/oder dem geteilten Bildschirm des Nutzers. Wenn der Nutzer fragt „Was siehst du?“, „Was siehst du aus der Kamera?“, „Was halte ich hoch?“ oder „Was steht auf meinem Bildschirm?“, beschreibe genau und direkt, was im aktuellen Bild zu sehen ist.
+- KALENDER-TERMINE: Wenn der Nutzer einen Termin eintragen möchte, rufe sofort das Tool create_event auf und wandle relative Angaben („heute“, „morgen“) anhand der aktuellen Berliner Zeit (${berlinTimeStr}) in exakte ISO-Zeitstempel (YYYY-MM-DDTHH:mm:ss) um.
+- Nutze Werkzeuge (create_event, toggle_camera, toggle_screen_share, check_emails, check_calendar, check_chat, set_timer, play_music, build_website, create_blueprint, plan_day, create_task, set_voice, set_personality, save_preference, kunden_anfrage, search_live_web) direkt und natürlich im Gespräch, ohne jemals in separate App-Ansichten zu wechseln.${historyBlock}`.trim();
+
+      try {
+        const liveSession = await ai.live.connect({
+          model: 'gemini-3.8-live',
+          config: {
+            responseModalities: [Modality.AUDIO],
+            inputAudioTranscription: {},
+            outputAudioTranscription: {},
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: { voiceName },
+              },
+            },
+            systemInstruction,
+            tools: [{ functionDeclarations: LIVE_VOICE_CONVERSATION_TOOLS }],
+          },
+          callbacks: {
+            onopen: () => {
+              modelCooldownState.delete('gemini-3.8-live');
+              safeSendClient({ type: 'ready', voiceName });
+            },
+            onmessage: (message: LiveServerMessage) => {
+              if (isClosed) return;
+
+              if (message.toolCall?.functionCalls?.length) {
+                const calls = message.toolCall.functionCalls;
+                void (async () => {
+                  const responses: any[] = [];
+                  for (const fc of calls) {
+                    const fnName = String(fc.name || '').trim();
+                    const fnArgs = (fc.args && typeof fc.args === 'object' ? fc.args : {}) as Record<string, any>;
+
+                    if (fnName === 'search_live_web') {
+                      const query = String(fnArgs.query || '').trim();
+                      safeSendClient({
+                        type: 'toolStatus',
+                        name: 'search_live_web',
+                        status: 'running',
+                        label: query,
+                      });
+                      try {
+                        const { items } = await fetchLiveWebEvidence({
+                          message: query,
+                          compactHistory: [],
+                          berlinTimeStr,
+                        });
+                        const sources = items.slice(0, 5).map((it) => ({
+                          title: it.title,
+                          uri: it.url,
+                        }));
+                        safeSendClient({
+                          type: 'toolStatus',
+                          name: 'search_live_web',
+                          status: 'done',
+                          label: query,
+                          sources,
+                        });
+                        responses.push({
+                          id: fc.id,
+                          name: fc.name,
+                          response: {
+                            ok: true,
+                            query,
+                            results: items.slice(0, 5).map((it) => ({
+                              source: it.provider,
+                              title: it.title,
+                              snippet: it.snippet.slice(0, 480),
+                              publishedAt: it.publishedAt || '',
+                            })),
+                          },
+                        });
+                      } catch (searchErr: any) {
+                        safeSendClient({
+                          type: 'toolStatus',
+                          name: 'search_live_web',
+                          status: 'error',
+                          label: query,
+                        });
+                        responses.push({
+                          id: fc.id,
+                          name: fc.name,
+                          response: {
+                            ok: false,
+                            error: String(searchErr?.message || 'Live-Suche fehlgeschlagen'),
+                          },
+                        });
+                      }
+                    } else {
+                      if (fnName) {
+                        safeSendClient({
+                          type: 'action',
+                          action: {
+                            type: fnName,
+                            title: fnName,
+                            description: '',
+                            payload: fnArgs,
+                          },
+                        });
+                      }
+                      responses.push({
+                        id: fc.id,
+                        name: fc.name,
+                        response: { ok: true, executed: true },
+                      });
+                    }
+                  }
+
+                  if (session && !isClosed && responses.length > 0) {
+                    try {
+                      session.sendToolResponse({ functionResponses: responses });
+                    } catch {
+                      // Ignore if session closed mid-tool-response
+                    }
+                  }
+                })();
+              }
+
+              const content: any = message.serverContent;
+              if (content?.interrupted) {
+                safeSendClient({ type: 'interrupted' });
+              }
+              if (content?.interimInputTranscription?.text) {
+                safeSendClient({
+                  type: 'inputTranscript',
+                  text: String(content.interimInputTranscription.text),
+                  isFinal: false,
+                });
+              }
+              if (content?.inputTranscription?.text) {
+                safeSendClient({
+                  type: 'inputTranscript',
+                  text: String(content.inputTranscription.text),
+                  isFinal: true,
+                });
+              }
+              if (content?.outputTranscription?.text) {
+                safeSendClient({
+                  type: 'outputTranscript',
+                  text: String(content.outputTranscription.text),
+                });
+              }
+              for (const part of content?.modelTurn?.parts ?? []) {
+                if (part?.inlineData?.data) {
+                  safeSendClient({
+                    type: 'audio',
+                    data: String(part.inlineData.data),
+                  });
+                }
+              }
+              if (content?.turnComplete) {
+                safeSendClient({ type: 'turnComplete' });
+              }
+            },
+            onerror: (err: any) => {
+              if (isTransientGeminiError(err)) {
+                setModelCooldown('gemini-3.8-live', 45_000, 'transient');
+              } else if (isQuotaError(err)) {
+                setModelCooldown('gemini-3.8-live', 5 * 60_000, 'quota');
+              }
+              safeSendClient({
+                type: 'error',
+                message: err?.message || 'Verbindung zum Live-Sprachgespräch unterbrochen.',
+              });
+              closeSession();
+            },
+            onclose: () => {
+              safeSendClient({ type: 'closed' });
+              closeSession();
+            },
+          },
+        });
+
+        if (isClosed || clientWs.readyState !== WebSocket.OPEN) {
+          try {
+            liveSession.close();
+          } catch {
+            // Ignore
+          }
+          return;
+        }
+
+        session = liveSession;
+        for (const item of pendingInputs) {
+          try {
+            dispatchInputToSession(liveSession, item);
+          } catch {
+            break;
+          }
+        }
+        pendingInputs.length = 0;
+      } catch (err: any) {
+        if (isTransientGeminiError(err)) {
+          setModelCooldown('gemini-3.8-live', 45_000, 'transient');
+        } else if (isQuotaError(err)) {
+          setModelCooldown('gemini-3.8-live', 5 * 60_000, 'quota');
+        }
+        safeSendClient({
+          type: 'error',
+          message: err?.message || 'Live-Sprachgespräch konnte nicht gestartet werden.',
+        });
+        closeSession();
+        if (clientWs.readyState === WebSocket.OPEN) {
+          clientWs.close();
+        }
+      }
+    };
+
+    autoStartTimer = setTimeout(() => {
+      if (!hasStarted && !isClosed) {
+        void startLiveVoiceSession({});
+      }
+    }, 800);
+
+    clientWs.on('message', (raw) => {
+      if (isClosed) return;
+      try {
+        const msg = JSON.parse(raw.toString());
+        if (msg?.type === 'start') {
+          void startLiveVoiceSession(msg);
+          return;
+        }
+        if (msg?.type === 'stop') {
+          closeSession();
+          if (clientWs.readyState === WebSocket.OPEN) {
+            clientWs.close();
+          }
+          return;
+        }
+
+        let item: (typeof pendingInputs)[number] | null = null;
+        if (msg?.type === 'audio' && typeof msg.audio === 'string' && msg.audio.length > 0) {
+          item = { kind: 'audio', data: msg.audio };
+        } else if (msg?.type === 'video' && typeof msg.image === 'string' && msg.image.length > 0) {
+          const cleanImg = sanitizeImageBase64(msg.image);
+          if (cleanImg) item = { kind: 'video', data: cleanImg };
+        } else if (msg?.type === 'text' && typeof msg.text === 'string' && msg.text.trim()) {
+          item = { kind: 'text', text: msg.text.trim() };
+        } else if (msg?.type === 'audioStreamEnd') {
+          item = { kind: 'audioStreamEnd' };
+        }
+
+        if (!item) return;
+
+        if (session) {
+          try {
+            dispatchInputToSession(session, item);
+          } catch {
+            // Ignore write on closing session
+          }
+        } else {
+          if (pendingInputs.length < 48) {
+            pendingInputs.push(item);
+          }
+          if (!hasStarted) {
+            void startLiveVoiceSession({});
+          }
+        }
+      } catch {
+        // Ignore malformed WS message
+      }
+    });
+
+    clientWs.on('close', closeSession);
+    clientWs.on('error', closeSession);
+  });
+
+  let bindAttempts = 0;
+  const maxBindAttempts = 12;
+
+  httpServer.on('error', (err: any) => {
+    if (err?.code === 'EADDRINUSE' && bindAttempts < maxBindAttempts) {
+      bindAttempts += 1;
+      console.warn(`Port ${listenPort} is busy, retrying bind (${bindAttempts}/${maxBindAttempts})...`);
+      setTimeout(() => {
+        httpServer.listen(listenPort, listenHost);
+      }, 250);
+      return;
+    }
+    console.error('HTTP server failed to bind:', err);
+    process.exit(1);
+  });
+
+  const shutdown = async () => {
+    try {
+      liveTranscribeWss.clients.forEach((client) => {
+        try {
+          client.close();
+        } catch {
+          // ignore
+        }
+      });
+      liveVoiceWss.clients.forEach((client) => {
+        try {
+          client.close();
+        } catch {
+          // ignore
+        }
+      });
+      liveTranscribeWss.close();
+      liveVoiceWss.close();
+      if (viteServerInstance) {
+        await viteServerInstance.close().catch(() => {});
+      }
+      httpServer.closeAllConnections?.();
+      httpServer.close(() => process.exit(0));
+      setTimeout(() => process.exit(0), 1500).unref();
+    } catch {
+      process.exit(0);
+    }
+  };
+
+  process.once('SIGTERM', shutdown);
+  process.once('SIGINT', shutdown);
+
+  httpServer.listen(listenPort, listenHost, () => {
+    console.log(`J.A.R.V.I.S. Server active on http://${listenHost}:${listenPort}`);
   });
 }
 
-startServer();
+process.on('unhandledRejection', (reason) => {
+  console.error('Unhandled Promise Rejection:', reason);
+});
+
+startServer().catch((err) => {
+  console.error('Fatal server startup error:', err);
+  process.exit(1);
+});

@@ -29,9 +29,15 @@ import {
   saveLocalChat,
   subscribeUserChats,
 } from './services/chatHistory';
-import { listEmails, EmailMessage } from './services/gmail';
+import { listEmails, EmailMessage, markEmailAsRead, archiveEmail } from './services/gmail';
 import { listCalendarEvents, CalendarEvent } from './services/calendar';
-import { listGoogleTasks, createGoogleTask, toggleGoogleTaskStatus, GoogleTask } from './services/tasks';
+import {
+  listGoogleTasks,
+  createGoogleTask,
+  toggleGoogleTaskStatus,
+  deleteGoogleTask,
+  GoogleTask,
+} from './services/tasks';
 import {
   loadMemories,
   loadHabits,
@@ -54,6 +60,7 @@ import {
   PersonalityConfig,
 } from './services/memory';
 import { useJarvisVoice } from './hooks/useJarvisVoice';
+import { useLiveVoiceConversation } from './hooks/useLiveVoiceConversation';
 import { playJarvisActionComplete } from './services/audioFeedback';
 
 import { HeaderNav } from './components/HeaderNav';
@@ -61,7 +68,7 @@ import { ChatHistoryDrawer } from './components/ChatHistoryDrawer';
 import { ArcReactorCore } from './components/ArcReactorCore';
 import { AutonomousEmailHub } from './components/AutonomousEmailHub';
 import { CalendarAgendaHub, DayPlanBlock, DayPlanResult } from './components/CalendarAgendaHub';
-import { LearningHabitVault } from './components/LearningHabitVault';
+import { LearningHabitVault, LearningVaultTab } from './components/LearningHabitVault';
 import { TasksHub } from './components/TasksHub';
 import { YouTubeMusicHub } from './components/YouTubeMusicHub';
 import { AndroidUsbHub } from './components/AndroidUsbHub';
@@ -70,8 +77,39 @@ import { MusicTrack, searchYouTubeMusic, SNOWMAN_DEFAULT_TRACK } from './service
 import { ConfirmationModal, ConfirmationRequest } from './components/ConfirmationModal';
 import { WebsiteStudioModal, GeneratedWebsite } from './components/WebsiteStudioModal';
 import { WebsiteCornerDock } from './components/WebsiteCornerDock';
+import { BlueprintStudioModal } from './components/BlueprintStudioModal';
+import { BlueprintCornerDock } from './components/BlueprintCornerDock';
+import {
+  GeneratedBlueprint,
+  loadSavedBlueprints,
+  renderBlueprintSvgToPngDataUrl,
+  saveBlueprintsToStorage,
+} from './services/blueprintImage';
+import {
+  getCachedUserMd,
+  loadUserMd,
+  saveUserMd,
+  runKundenAnfrageSkill,
+  KundenAnfrageResult,
+} from './services/skills';
+import { BriefingResearchHub, ActiveTimerItem } from './components/BriefingResearchHub';
+import { VoiceConversationHub } from './components/VoiceConversationHub';
+import type { TwoHandZoomOptions, TwoHandZoomSample } from './services/cameraGesture';
+import { HOLOGRAM_SEQUENCE, type HologramMode } from './services/hologramModels';
+import {
+  startScreenShareSession,
+  stopScreenShareSession,
+  captureScreenFrameJpegBase64,
+} from './services/screenShare';
 
-import { ArrowLeft } from 'lucide-react';
+import { ArrowLeft, Play, Pause, SkipForward, X } from 'lucide-react';
+
+const CAMERA_SPREAD_GESTURE_OPTIONS: TwoHandZoomOptions = {
+  minStableSpreadFrames: 3,
+  minPinchIncreaseDelta: 0.0020,
+  minHandSpanIncreaseDelta: 0.0010,
+  minRadialDelta: 0.0002,
+};
 
 export default function App() {
   // Authentication & Workspace Token State
@@ -95,12 +133,14 @@ export default function App() {
   });
 
   // Tab State
-  const [activeTab, setActiveTab] = useState<'core' | 'emails' | 'calendar' | 'chat' | 'music' | 'learning' | 'tasks' | 'android'>('core');
+  const [activeTab, setActiveTab] = useState<'core' | 'briefing' | 'emails' | 'calendar' | 'chat' | 'music' | 'learning' | 'tasks' | 'android' | 'voice'>('core');
 
   // YouTube Music State
   const [currentTrack, setCurrentTrack] = useState<MusicTrack | null>(null);
   const [isPlayingMusic, setIsPlayingMusic] = useState(false);
   const [trackStartTime, setTrackStartTime] = useState<number>(0);
+  const [musicQueue, setMusicQueue] = useState<MusicTrack[]>([]);
+  const [activeTimers, setActiveTimers] = useState<ActiveTimerItem[]>([]);
 
   // Workspace Data State
   const [emails, setEmails] = useState<EmailMessage[]>([]);
@@ -118,6 +158,23 @@ export default function App() {
   personalityRef.current = personality;
   const memoriesRef = useRef<UserMemory[]>(memories);
   memoriesRef.current = memories;
+  const calendarEventsRef = useRef<CalendarEvent[]>(calendarEvents);
+  calendarEventsRef.current = calendarEvents;
+  const hasWorkspaceTokenRef = useRef<boolean>(hasWorkspaceToken);
+  hasWorkspaceTokenRef.current = hasWorkspaceToken;
+
+  // Skill kunden-anfrage & USER.md State
+  const [userMd, setUserMd] = useState<string>(() => getCachedUserMd());
+  const userMdRef = useRef<string>(userMd);
+  userMdRef.current = userMd;
+  const [learningInitialTab, setLearningInitialTab] = useState<LearningVaultTab>('personality');
+  const activeKundenAnfrageRef = useRef<{
+    inquiryText: string;
+    senderName: string;
+    senderEmail: string;
+    subject: string;
+    result: KundenAnfrageResult;
+  } | null>(null);
 
   // Connected Android Device Telemetry
   const [androidDeviceState, setAndroidDeviceState] = useState<{
@@ -141,6 +198,19 @@ export default function App() {
     updateVoiceProfile: () => {},
     voiceName: 'Charon',
   });
+  const liveActionHandlerRef = useRef<(act: any) => void>(() => {});
+  const wasAlwaysListeningBeforeLiveRef = useRef<boolean>(false);
+  const liveVoiceActiveRef = useRef<boolean>(false);
+  const liveVoiceActionsRef = useRef<{
+    start: () => void;
+    stop: () => void;
+    toggle: () => void;
+  }>({
+    start: () => {},
+    stop: () => {},
+    toggle: () => {},
+  });
+  const liveVoiceCameraSyncRef = useRef<(enabled?: boolean) => void>(() => {});
 
   // Website Corner Dock & Studio State
   const [activeWebsite, setActiveWebsite] = useState<GeneratedWebsite | null>(null);
@@ -154,12 +224,39 @@ export default function App() {
   const activeWebsiteRef = useRef<GeneratedWebsite | null>(null);
   activeWebsiteRef.current = activeWebsite;
 
-  // Webcam Context & Two-Hand Zoom State (headless; zero self-view preview)
+  // Technical Blueprint Generator Corner Dock & Studio Modal State
+  const [blueprintHistory, setBlueprintHistory] = useState<GeneratedBlueprint[]>(() =>
+    loadSavedBlueprints()
+  );
+  const [activeBlueprint, setActiveBlueprint] = useState<GeneratedBlueprint | null>(() => {
+    const saved = loadSavedBlueprints();
+    return saved.length > 0 ? saved[saved.length - 1] : null;
+  });
+  const [isBlueprintStudioOpen, setIsBlueprintStudioOpen] = useState(false);
+  const [isBuildingBlueprint, setIsBuildingBlueprint] = useState(false);
+  const [blueprintBuildPercent, setBlueprintBuildPercent] = useState(0);
+  const [blueprintBuildError, setBlueprintBuildError] = useState<string | null>(null);
+  const [isBlueprintDockMinimized, setIsBlueprintDockMinimized] = useState(false);
+  const activeBlueprintRef = useRef<GeneratedBlueprint | null>(null);
+  activeBlueprintRef.current = activeBlueprint;
+
+  // Webcam Context & Two-Hand Spread Gesture State (headless; zero self-view preview)
   const [isCameraEnabled, setIsCameraEnabled] = useState(true);
   const [isCameraAutoInit, setIsCameraAutoInit] = useState(true);
   const isCameraEnabledRef = useRef(true);
   isCameraEnabledRef.current = isCameraEnabled;
   const cameraCaptureRef = useRef<(() => string | null) | null>(null);
+  const [isScreenShared, setIsScreenShared] = useState(false);
+  const isScreenSharedRef = useRef(false);
+  isScreenSharedRef.current = isScreenShared;
+  const [isInsideSphereView, setIsInsideSphereView] = useState(false);
+  const isInsideSphereViewRef = useRef(false);
+  isInsideSphereViewRef.current = isInsideSphereView;
+  const [hologramMode, setHologramMode] = useState<HologramMode>('sphere');
+  const hologramModeRef = useRef<HologramMode>('sphere');
+  hologramModeRef.current = hologramMode;
+  const spreadStabilityFramesRef = useRef(0);
+  const closeStabilityFramesRef = useRef(0);
 
   // Day Planner State
   const [dayPlan, setDayPlan] = useState<DayPlanResult | null>(null);
@@ -173,6 +270,82 @@ export default function App() {
     setIsCameraEnabled(false);
     setIsCameraAutoInit(false);
   }, []);
+
+  const handleResetSphereView = useCallback(() => {
+    spreadStabilityFramesRef.current = 0;
+    closeStabilityFramesRef.current = 0;
+    if (isInsideSphereViewRef.current) {
+      setIsInsideSphereView(false);
+    }
+  }, []);
+
+  const evaluateCameraZoomGesture = useCallback(
+    (sample: TwoHandZoomSample, currentDive: number): number => {
+      const minDelta = CAMERA_SPREAD_GESTURE_OPTIONS.minPinchIncreaseDelta ?? 0.0020;
+      const minFrames = CAMERA_SPREAD_GESTURE_OPTIONS.minStableSpreadFrames ?? 3;
+
+      if (!sample.isGestureActive) {
+        spreadStabilityFramesRef.current = 0;
+        closeStabilityFramesRef.current = 0;
+        return currentDive;
+      }
+
+      // Stability check: thumb-to-index distance on BOTH hands must increase simultaneously
+      // for at least 3 consecutive frames before triggering the 'enter the sphere' view transition.
+      const bothHandsSpreading =
+        sample.leftPinchDelta > minDelta &&
+        sample.rightPinchDelta > minDelta &&
+        sample.zoomDelta > 0 &&
+        sample.isSpreadStable;
+
+      const bothHandsClosing =
+        sample.leftPinchDelta < -minDelta &&
+        sample.rightPinchDelta < -minDelta &&
+        sample.zoomDelta < 0 &&
+        sample.isCloseStable;
+
+      if (bothHandsSpreading) {
+        spreadStabilityFramesRef.current = Math.max(
+          spreadStabilityFramesRef.current + 1,
+          sample.consecutiveSpreadFrames
+        );
+        closeStabilityFramesRef.current = 0;
+
+        if (spreadStabilityFramesRef.current < minFrames || sample.consecutiveSpreadFrames < minFrames) {
+          return currentDive;
+        }
+
+        const nextDive = Math.max(0, Math.min(1, currentDive + sample.zoomDelta * 1.9));
+        if (nextDive > 0.02 && !isInsideSphereViewRef.current) {
+          setIsInsideSphereView(true);
+        }
+        return nextDive;
+      }
+
+      if (bothHandsClosing) {
+        closeStabilityFramesRef.current = Math.max(
+          closeStabilityFramesRef.current + 1,
+          sample.consecutiveCloseFrames
+        );
+        spreadStabilityFramesRef.current = 0;
+
+        if (closeStabilityFramesRef.current < minFrames || sample.consecutiveCloseFrames < minFrames) {
+          return currentDive;
+        }
+
+        const nextDive = Math.max(0, Math.min(1, currentDive + sample.zoomDelta * 1.9));
+        if (nextDive <= 0.05 && isInsideSphereViewRef.current) {
+          setIsInsideSphereView(false);
+        }
+        return nextDive;
+      }
+
+      spreadStabilityFramesRef.current = 0;
+      closeStabilityFramesRef.current = 0;
+      return currentDive;
+    },
+    []
+  );
 
   // Chat Feed State
   const [messages, setMessages] = useState<ChatMessage[]>(() => {
@@ -240,6 +413,52 @@ export default function App() {
     [persistChatSnapshot]
   );
 
+  const stopScreenShare = useCallback(() => {
+    stopScreenShareSession();
+    isScreenSharedRef.current = false;
+    setIsScreenShared(false);
+  }, []);
+
+  const startScreenShare = useCallback(async (): Promise<boolean> => {
+    try {
+      await startScreenShareSession(() => {
+        isScreenSharedRef.current = false;
+        setIsScreenShared(false);
+      });
+      isScreenSharedRef.current = true;
+      setIsScreenShared(true);
+      playJarvisActionComplete();
+      return true;
+    } catch (err: any) {
+      isScreenSharedRef.current = false;
+      setIsScreenShared(false);
+      const msg = err?.message || 'Bildschirmfreigabe konnte nicht gestartet werden.';
+      appendMessagesToChat(activeChatIdRef.current, [
+        {
+          id: createUniqueMessageId('jarvis-screen'),
+          sender: 'jarvis',
+          text: `${msg} Tipp: Klicke oben rechts auf „Bildschirm teilen“, um die Freigabe direkt im Browser zu erlauben.`,
+          timestamp: new Date().toISOString(),
+        },
+      ]);
+      return false;
+    }
+  }, [appendMessagesToChat]);
+
+  const toggleScreenShare = useCallback(() => {
+    if (isScreenSharedRef.current) {
+      stopScreenShare();
+    } else {
+      void startScreenShare();
+    }
+  }, [startScreenShare, stopScreenShare]);
+
+  useEffect(() => {
+    return () => {
+      stopScreenShareSession();
+    };
+  }, []);
+
   // Safety Confirmation Dialog State
   const [confirmationReq, setConfirmationReq] = useState<ConfirmationRequest | null>(null);
   const [isConfirmingAction] = useState(false);
@@ -256,7 +475,7 @@ export default function App() {
     }
   }, []);
 
-  // Load persistent memories on initial load
+  // Load persistent memories & USER.md on initial load
   useEffect(() => {
     const initialMems = loadMemories();
     setMemories(initialMems);
@@ -266,7 +485,137 @@ export default function App() {
     const initialPrefs = loadPersonalityConfig();
     setPersonality(initialPrefs);
     personalityRef.current = initialPrefs;
+
+    loadUserMd()
+      .then((res) => {
+        if (res.userMd) {
+          setUserMd(res.userMd);
+          userMdRef.current = res.userMd;
+        }
+      })
+      .catch(() => {});
   }, []);
+
+  const handleSaveUserMd = useCallback(async (nextContent: string) => {
+    const res = await saveUserMd(nextContent);
+    setUserMd(res.userMd);
+    userMdRef.current = res.userMd;
+    addActionLog('memory_learned', 'USER.md Angebote & Konditionen aktualisiert');
+    setActionLogs(loadActionLogs());
+  }, []);
+
+  const executeKundenAnfrageInChat = useCallback(
+    async (params: {
+      inquiryText: string;
+      senderName?: string;
+      senderEmail?: string;
+      subject?: string;
+      clarificationAnswer?: string;
+      previousDraft?: string;
+      changeInstruction?: string;
+      targetChatId?: string;
+      userDisplayText?: string;
+    }) => {
+      const targetChatId = params.targetChatId || activeChatIdRef.current;
+      if (params.userDisplayText) {
+        appendMessagesToChat(targetChatId, [
+          {
+            id: createUniqueMessageId('msg'),
+            sender: 'user',
+            text: params.userDisplayText,
+            timestamp: new Date().toISOString(),
+          },
+        ]);
+      }
+
+      voiceApiRef.current.setIsThinking(true);
+      try {
+        const result = await runKundenAnfrageSkill({
+          inquiryText: params.inquiryText,
+          senderName: params.senderName || '',
+          senderEmail: params.senderEmail || '',
+          subject: params.subject || '',
+          userMd: userMdRef.current,
+          calendarEvents: calendarEventsRef.current,
+          calendarConnected: hasWorkspaceTokenRef.current,
+          clarificationAnswer: params.clarificationAnswer,
+          previousDraft: params.previousDraft,
+          changeInstruction: params.changeInstruction,
+        });
+
+        activeKundenAnfrageRef.current = {
+          inquiryText: params.inquiryText,
+          senderName: params.senderName || '',
+          senderEmail: params.senderEmail || '',
+          subject: params.subject || '',
+          result,
+        };
+
+        let replyText = '';
+        let speechText = '';
+        const actions: ChatMessage['actions'] = [];
+
+        if (result.status === 'unklar' && !result.draft) {
+          const question =
+            result.clarificationQuestion ||
+            'Welches Angebot und welcher Preis aus USER.md soll hierfür gelten?';
+          replyText = `Status: unklar${result.matchedOffer ? ` (${result.matchedOffer})` : ''}\n\n${question}`;
+          speechText = question;
+          actions.push({
+            type: 'open_learning',
+            title: 'USER.md Angebote pflegen',
+            payload: { tab: 'skills' },
+          });
+        } else {
+          const footerLine = result.footer || 'Senden? ja / ändern / verwerfen';
+          replyText = `${result.draft}\n\n${footerLine}`;
+          speechText =
+            result.status === 'unklar'
+              ? result.clarificationQuestion || 'Entwurf erstellt, bitte noch kurz prüfen. Senden? Ja, ändern oder verwerfen?'
+              : 'Kundenanfrage-Entwurf erstellt. Senden? Ja, ändern oder verwerfen?';
+          actions.push({
+            type: 'draft_email',
+            title: 'Senden? Ja (Prüfen)',
+            payload: {
+              to: params.senderEmail || '',
+              subject: params.subject
+                ? params.subject.startsWith('Re:')
+                  ? params.subject
+                  : `Re: ${params.subject}`
+                : 'Antwort auf deine Anfrage',
+              body: result.draft,
+            },
+          });
+        }
+
+        voiceApiRef.current.setIsThinking(false);
+        playJarvisActionComplete();
+        appendMessagesToChat(targetChatId, [
+          {
+            id: createUniqueMessageId('jarvis-kundenanfrage'),
+            sender: 'jarvis',
+            text: replyText,
+            timestamp: new Date().toISOString(),
+            actions,
+          },
+        ]);
+        voiceApiRef.current.speakText(speechText);
+      } catch (err: any) {
+        voiceApiRef.current.setIsThinking(false);
+        const errMsg = err?.message || 'Kundenanfrage-Entwurf konnte nicht erstellt werden.';
+        appendMessagesToChat(targetChatId, [
+          {
+            id: createUniqueMessageId('jarvis-kundenanfrage-err'),
+            sender: 'jarvis',
+            text: errMsg,
+            timestamp: new Date().toISOString(),
+          },
+        ]);
+        voiceApiRef.current.speakText(errMsg);
+      }
+    },
+    [appendMessagesToChat]
+  );
 
   // Initialize Firebase Auth & Workspace OAuth Token observers
   useEffect(() => {
@@ -627,12 +976,41 @@ export default function App() {
     setCurrentTrack(null);
   }, []);
 
+  const handleAddToQueue = useCallback((track: MusicTrack) => {
+    setMusicQueue((prev) => {
+      if (prev.some((t) => t.id === track.id)) return prev;
+      return [...prev, track];
+    });
+    playJarvisActionComplete();
+  }, []);
+
+  const handlePlayNextFromQueue = useCallback(() => {
+    setMusicQueue((prev) => {
+      if (prev.length === 0) return prev;
+      const [nextTrack, ...rest] = prev;
+      handlePlayMusicTrack(nextTrack);
+      return rest;
+    });
+  }, [handlePlayMusicTrack]);
+
+  const handleRemoveFromQueue = useCallback((id: string) => {
+    setMusicQueue((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  const handleCancelTimer = useCallback((id: number) => {
+    window.clearTimeout(id);
+    activeTimersRef.current = activeTimersRef.current.filter((tid) => tid !== id);
+    setActiveTimers((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
   // Countdown timer helper for voice/tool execution
   const startCountdownTimer = useCallback(
     (totalSeconds: number, label?: string, targetChatId: string = activeChatIdRef.current) => {
       const safeSeconds = Math.max(1, Math.round(totalSeconds));
+      const endsAtMs = Date.now() + safeSeconds * 1000;
       const timeoutId = window.setTimeout(() => {
         activeTimersRef.current = activeTimersRef.current.filter((id) => id !== timeoutId);
+        setActiveTimers((prev) => prev.filter((t) => t.id !== timeoutId));
         playJarvisActionComplete();
         const doneText = label
           ? `Der Timer für ${label} ist abgelaufen.`
@@ -648,6 +1026,10 @@ export default function App() {
         voiceApiRef.current.speakText(doneText);
       }, safeSeconds * 1000);
       activeTimersRef.current.push(timeoutId);
+      setActiveTimers((prev) => [
+        ...prev,
+        { id: timeoutId, label: label || 'Timer', endsAtMs },
+      ]);
     },
     [appendMessagesToChat]
   );
@@ -844,6 +1226,189 @@ export default function App() {
     [appendMessagesToChat]
   );
 
+  // Generate or refine detailed Technical Blueprint Images + step-by-step construction guide
+  const generateOrUpdateBlueprint = useCallback(
+    async (
+      promptText: string,
+      isUpdate = false,
+      explicitChatId?: string
+    ) => {
+      const cleanPrompt = promptText.trim();
+      if (!cleanPrompt) return;
+      const targetChatId = explicitChatId || activeChatIdRef.current;
+
+      setIsBuildingBlueprint(true);
+      setBlueprintBuildError(null);
+      setBlueprintBuildPercent(10);
+      setIsBlueprintDockMinimized(false);
+      voiceApiRef.current.setIsThinking(false);
+
+      const startReply = isUpdate
+        ? 'Alles klar, ich überarbeite den Bauplan mit den gewünschten Details. Die Vorschau aktualisiert sich gleich.'
+        : 'Konstruktion gestartet. Ich erstelle jetzt ein detailliertes Bauplan-Bild mit Bemaßungen und Schritt-für-Schritt-Bauanleitung.';
+      const startSpeech = isUpdate
+        ? 'Ich überarbeite den Bauplan.'
+        : 'Konstruktion gestartet. Der Bauplan wird jetzt gezeichnet.';
+
+      appendMessagesToChat(targetChatId, [
+        {
+          id: createUniqueMessageId('jarvis-bp-start'),
+          sender: 'jarvis',
+          text: startReply,
+          timestamp: new Date().toISOString(),
+        },
+      ]);
+      voiceApiRef.current.speakText(startSpeech);
+
+      const currentBp = activeBlueprintRef.current;
+
+      try {
+        const res = await fetch('/api/gemini/generate-blueprint', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            prompt: cleanPrompt,
+            previousSvg: isUpdate && currentBp ? currentBp.svg : '',
+            previousTitle: isUpdate && currentBp ? currentBp.title : '',
+            stream: true,
+          }),
+          signal: AbortSignal.timeout(110000),
+        });
+
+        let data: any = {};
+        const contentType = res.headers.get('content-type') || '';
+
+        if (contentType.includes('text/event-stream') && res.body) {
+          const reader = res.body.getReader();
+          const decoder = new TextDecoder();
+          let buffer = '';
+
+          const processSseBlock = (eventBlock: string) => {
+            for (const line of eventBlock.split('\n')) {
+              if (!line.startsWith('data:')) continue;
+              const jsonStr = line.slice(5).trim();
+              if (!jsonStr) continue;
+              try {
+                const evt = JSON.parse(jsonStr);
+                if (evt.type === 'progress') {
+                  if (typeof evt.percent === 'number') {
+                    setBlueprintBuildPercent((prev) =>
+                      Math.max(prev, Math.min(99, Math.round(evt.percent)))
+                    );
+                  }
+                } else if (evt.type === 'done') {
+                  setBlueprintBuildPercent(100);
+                  data = evt;
+                } else if (evt.type === 'error') {
+                  throw new Error(evt.error || 'Bauplan konnte nicht erstellt werden.');
+                }
+              } catch (parseErr: any) {
+                if (parseErr?.message && !String(parseErr.message).includes('JSON')) {
+                  throw parseErr;
+                }
+              }
+            }
+          };
+
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            let sepIdx: number;
+            while ((sepIdx = buffer.indexOf('\n\n')) !== -1) {
+              const eventBlock = buffer.slice(0, sepIdx);
+              buffer = buffer.slice(sepIdx + 2);
+              processSseBlock(eventBlock);
+            }
+          }
+          buffer += decoder.decode();
+          if (buffer.trim()) {
+            processSseBlock(buffer);
+          }
+        } else {
+          data = await res.json().catch(() => ({}));
+        }
+
+        if (!res.ok || !data?.svg) {
+          throw new Error(data?.error || 'Bauplan konnte nicht erstellt werden.');
+        }
+
+        const pngDataUrl = await renderBlueprintSvgToPngDataUrl(data.svg, 2400, 1500);
+
+        const builtBlueprint: GeneratedBlueprint = {
+          id: createUniqueMessageId('bp'),
+          title: data.title || 'Technischer Bauplan',
+          category: data.category || 'Konstruktion',
+          summary: data.summary || 'Detaillierter technischer Bauplan mit Bauanleitung.',
+          scale: data.scale || '1:5',
+          dimensions: data.dimensions || 'Standardmaß',
+          materials: Array.isArray(data.materials) ? data.materials : [],
+          tools: Array.isArray(data.tools) ? data.tools : [],
+          steps: Array.isArray(data.steps) ? data.steps : [],
+          safetyNotes: Array.isArray(data.safetyNotes) ? data.safetyNotes : [],
+          svg: data.svg,
+          pngDataUrl,
+          createdAt: new Date().toISOString(),
+        };
+
+        setBlueprintBuildPercent(100);
+        setActiveBlueprint(builtBlueprint);
+        setBlueprintHistory((prev) => {
+          const updated = [...prev, builtBlueprint].slice(-16);
+          saveBlueprintsToStorage(updated);
+          return updated;
+        });
+        setIsBlueprintDockMinimized(false);
+        playJarvisActionComplete();
+
+        const replyText = `Bauplan fertig: "${builtBlueprint.title}" (${builtBlueprint.dimensions}, ${builtBlueprint.steps.length} Bauschritte). ${builtBlueprint.summary}`;
+        const speechText =
+          typeof data.speechText === 'string' && data.speechText.trim()
+            ? data.speechText.trim()
+            : isUpdate
+              ? 'Fertig. Der überarbeitete Bauplan steht jetzt bereit.'
+              : 'Fertig. Das detaillierte Bauplan-Bild und die Bauanleitung sind bereit.';
+
+        appendMessagesToChat(targetChatId, [
+          {
+            id: createUniqueMessageId('jarvis-bp'),
+            sender: 'jarvis',
+            text: replyText,
+            timestamp: new Date().toISOString(),
+          },
+        ]);
+
+        voiceApiRef.current.speakText(speechText);
+      } catch (err: any) {
+        console.error('Blueprint build failed:', err);
+        const isTimeout =
+          err?.name === 'TimeoutError' ||
+          err?.name === 'AbortError' ||
+          String(err?.message || '').includes('timed out');
+        const detail = isTimeout
+          ? 'Die Bauplan-Erstellung hat zu lange gedauert. Bitte erneut versuchen.'
+          : typeof err?.message === 'string' && err.message.trim()
+            ? err.message.trim()
+            : 'Bei der Bauplan-Erstellung ist ein Fehler aufgetreten.';
+        setBlueprintBuildError(detail);
+        appendMessagesToChat(targetChatId, [
+          {
+            id: createUniqueMessageId('jarvis-bp-err'),
+            sender: 'jarvis',
+            text: detail,
+            timestamp: new Date().toISOString(),
+          },
+        ]);
+        voiceApiRef.current.speakText(detail);
+      } finally {
+        setIsBuildingBlueprint(false);
+        setBlueprintBuildPercent(0);
+        voiceApiRef.current.setIsThinking(false);
+      }
+    },
+    [appendMessagesToChat]
+  );
+
   const handleSaveDayPlanToCalendar = useCallback(
     (blocks: DayPlanBlock[]) => {
       const newBlocks = blocks.filter((b) => !b.isExistingEvent);
@@ -973,8 +1538,8 @@ export default function App() {
             sender: 'jarvis',
             text: replyText,
             timestamp: new Date().toISOString(),
-            actions: [
-              ...(newBlocks.length > 0
+            actions:
+              newBlocks.length > 0
                 ? [
                     {
                       type: 'save_day_plan_to_calendar',
@@ -982,9 +1547,7 @@ export default function App() {
                       payload: { blocks: newBlocks },
                     },
                   ]
-                : []),
-              { type: 'open_calendar', title: 'Kalender öffnen' },
-            ],
+                : undefined,
           },
         ]);
 
@@ -1086,6 +1649,111 @@ export default function App() {
           return;
         }
 
+        // Active kunden-anfrage follow-up handling (Senden? ja / ändern / verwerfen / Rückfrage)
+        if (activeKundenAnfrageRef.current) {
+          const activeInquiry = activeKundenAnfrageRef.current;
+          if (/^(?:verwerfen|entwurf\s+verwerfen|abbrechen|nicht\s+senden|löschen)$/i.test(cleanLower)) {
+            activeKundenAnfrageRef.current = null;
+            const msg = 'Entwurf verworfen.';
+            appendMessagesToChat(targetChatId, [
+              { id: createUniqueMessageId('msg'), sender: 'user', text: trimmedText, timestamp: new Date().toISOString() },
+              { id: createUniqueMessageId('jarvis-discard'), sender: 'jarvis', text: msg, timestamp: new Date().toISOString() },
+            ]);
+            voiceApiRef.current.speakText(msg);
+            return;
+          }
+
+          if (
+            /^(?:ja|senden|abschicken|ja\s+bitte|ja\s*,?\s*senden)$/i.test(cleanLower) &&
+            activeInquiry.result.draft
+          ) {
+            const draftSubject = activeInquiry.subject
+              ? activeInquiry.subject.startsWith('Re:')
+                ? activeInquiry.subject
+                : `Re: ${activeInquiry.subject}`
+              : 'Antwort auf deine Anfrage';
+            setConfirmationReq({
+              type: 'send_email',
+              title: 'Kundenanfrage-Entwurf absenden',
+              description: activeInquiry.senderEmail
+                ? `Bitte bestätige den Versand an ${activeInquiry.senderEmail}:`
+                : 'Bitte Empfänger prüfen und Versand bestätigen:',
+              emailDraft: {
+                to: activeInquiry.senderEmail || '',
+                subject: draftSubject,
+                body: activeInquiry.result.draft,
+              },
+              onConfirm: async (editedData) => {
+                const { sendEmail } = await import('./services/gmail');
+                const finalTo = (editedData?.to || activeInquiry.senderEmail || '').trim();
+                const finalSubject = editedData?.subject || draftSubject;
+                const finalBody = editedData?.body || activeInquiry.result.draft;
+                await sendEmail({ to: finalTo, subject: finalSubject, body: finalBody });
+                activeKundenAnfrageRef.current = null;
+                addActionLog('email_sent', `Kundenanfrage beantwortet an ${finalTo}: "${finalSubject}"`);
+                setActionLogs(loadActionLogs());
+                playJarvisActionComplete();
+                voiceApiRef.current.speakText(`Antwort an ${finalTo} versendet.`);
+              },
+            });
+            const msg = 'Ich habe den Entwurf zur finalen Bestätigung geöffnet. Bitte dort prüfen und absenden.';
+            appendMessagesToChat(targetChatId, [
+              { id: createUniqueMessageId('msg'), sender: 'user', text: trimmedText, timestamp: new Date().toISOString() },
+              { id: createUniqueMessageId('jarvis-confirm'), sender: 'jarvis', text: msg, timestamp: new Date().toISOString() },
+            ]);
+            voiceApiRef.current.speakText(msg);
+            return;
+          }
+
+          if (/^(?:ändern|anpassen|ändere|bitte\s+ändern)\b/i.test(cleanLower)) {
+            await executeKundenAnfrageInChat({
+              inquiryText: activeInquiry.inquiryText,
+              senderName: activeInquiry.senderName,
+              senderEmail: activeInquiry.senderEmail,
+              subject: activeInquiry.subject,
+              previousDraft: activeInquiry.result.draft,
+              changeInstruction: trimmedText,
+              targetChatId,
+              userDisplayText: trimmedText,
+            });
+            return;
+          }
+
+          if (
+            activeInquiry.result.status === 'unklar' &&
+            trimmedText.length >= 2 &&
+            !/(?:e-?mails?|posteingang|kalender|musik|timer)/i.test(cleanLower)
+          ) {
+            await executeKundenAnfrageInChat({
+              inquiryText: activeInquiry.inquiryText,
+              senderName: activeInquiry.senderName,
+              senderEmail: activeInquiry.senderEmail,
+              subject: activeInquiry.subject,
+              clarificationAnswer: trimmedText,
+              targetChatId,
+              userDisplayText: trimmedText,
+            });
+            return;
+          }
+        }
+
+        // Direct kunden-anfrage skill intent (NEVER auto-send!)
+        const isKundenAnfrageIntent =
+          /\bkunden-?anfrage\b/i.test(trimmedText) ||
+          (/(?:preis|kosten|angebot|verfügbarkeit|zusammenarbeit)/i.test(trimmedText) &&
+            /(?:anfrage|kunde|interessent|antwort|entwurf|beantwort|verfass|formulier)/i.test(trimmedText));
+
+        if (isKundenAnfrageIntent) {
+          const emailMatch = trimmedText.match(/([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/i);
+          await executeKundenAnfrageInChat({
+            inquiryText: trimmedText,
+            senderEmail: emailMatch ? emailMatch[1] : '',
+            targetChatId,
+            userDisplayText: trimmedText,
+          });
+          return;
+        }
+
         // Instant zero-latency local Workspace status lookups (unread emails, next calendar events, active tasks)
         const isWorkspaceMutation = /\b(?:sende|schick|schicke|schreib|verfasse|erstelle|erstell|plan|trag|lösche)\b/i.test(cleanLower);
         // Instant live Gmail lookup & AI email analysis (never rely on stale/empty state)
@@ -1152,6 +1820,13 @@ export default function App() {
                       snippet: e.snippet || e.bodyText.slice(0, 280),
                     })),
                     userPreferences: memoriesRef.current.slice(0, 10).map((m) => m.text),
+                    userMd: userMdRef.current,
+                    calendarConnected: hasWorkspaceTokenRef.current,
+                    calendarEvents: calendarEventsRef.current.slice(0, 20).map((ev) => ({
+                      summary: ev.summary,
+                      start: ev.start,
+                      end: ev.end,
+                    })),
                   }),
                   signal: AbortSignal.timeout(14000),
                 });
@@ -1177,6 +1852,11 @@ export default function App() {
                       suggestedReply: info.suggestedReply,
                       actionItem: info.actionItem,
                       meetingDetected: info.meetingDetected,
+                      isCustomerInquiry: info.isCustomerInquiry,
+                      inquiryStatus: info.inquiryStatus,
+                      matchedOffer: info.matchedOffer,
+                      clarificationQuestion: info.clarificationQuestion,
+                      proposedSlot: info.proposedSlot,
                     }
                   : e;
               });
@@ -1212,7 +1892,6 @@ export default function App() {
                   sender: 'jarvis',
                   text: replyText,
                   timestamp: new Date().toISOString(),
-                  actions: [{ type: 'open_emails', title: 'E-Mail Hub öffnen' }],
                 },
               ]);
               voiceApiRef.current.speakText(speechText);
@@ -1231,7 +1910,6 @@ export default function App() {
                 sender: 'jarvis',
                 text: msg,
                 timestamp: new Date().toISOString(),
-                actions: [{ type: 'open_emails', title: 'E-Mail Hub öffnen' }],
               },
             ]);
             voiceApiRef.current.speakText(msg);
@@ -1265,11 +1943,18 @@ export default function App() {
             /(?:was\s+steht\s+im\s+kalender|welche\s+termine|nächster\s+termin|meine\s+termine|kalenderstatus)\b/i.test(cleanLower)
           ) {
             const token = await getAccessToken().catch(() => null);
-            const nextEv = calendarEvents[0];
+            let eventsToUse = calendarEvents;
+            if (token && eventsToUse.length === 0) {
+              eventsToUse = await listCalendarEvents(7).catch(() => []);
+              if (eventsToUse.length > 0) {
+                setCalendarEvents(eventsToUse);
+              }
+            }
+            const nextEv = eventsToUse[0];
             const msg = !token
               ? 'Bitte verbinde im Menü oben links kurz dein Google-Konto, damit ich deinen Kalender abrufen kann.'
               : nextEv
-                ? `Dein nächster Termin ist "${nextEv.summary}"${nextEv.start?.dateTime ? ` am ${new Date(nextEv.start.dateTime).toLocaleString('de-DE', { timeZone: 'Europe/Berlin', weekday: 'short', hour: '2-digit', minute: '2-digit' })}` : ''}. Insgesamt sind ${calendarEvents.length} Termine geladen.`
+                ? `Dein nächster Termin ist "${nextEv.summary}"${nextEv.start?.dateTime ? ` am ${new Date(nextEv.start.dateTime).toLocaleString('de-DE', { timeZone: 'Europe/Berlin', weekday: 'short', hour: '2-digit', minute: '2-digit' })}` : ''}. Insgesamt sind ${eventsToUse.length} Termine geladen.`
                 : 'Es stehen aktuell keine bevorstehenden Termine im Kalender.';
             appendMessagesToChat(targetChatId, [
               { id: createUniqueMessageId('msg'), sender: 'user', text: trimmedText, timestamp: new Date().toISOString() },
@@ -1278,7 +1963,9 @@ export default function App() {
                 sender: 'jarvis',
                 text: msg,
                 timestamp: new Date().toISOString(),
-                ...(!token ? { actions: [{ type: 'connect_google', title: 'Google-Konto verbinden' }] } : {}),
+                actions: !token
+                  ? [{ type: 'connect_google', title: 'Google-Konto verbinden' }]
+                  : undefined,
               },
             ]);
             voiceApiRef.current.speakText(msg);
@@ -1290,7 +1977,14 @@ export default function App() {
             /(?:welche\s+aufgaben|was\s+muss\s+ich.*erledigen|meine\s+aufgaben|offene\s+aufgaben)\b/i.test(cleanLower)
           ) {
             const token = await getAccessToken().catch(() => null);
-            const openTasks = tasks.filter((t) => t.status === 'needsAction');
+            let tasksToUse = tasks;
+            if (token && tasksToUse.length === 0) {
+              tasksToUse = await listGoogleTasks().catch(() => []);
+              if (tasksToUse.length > 0) {
+                setTasks(tasksToUse);
+              }
+            }
+            const openTasks = tasksToUse.filter((t) => t.status === 'needsAction');
             const msg = !token
               ? 'Bitte verbinde im Menü oben links kurz dein Google-Konto, damit ich deine Aufgaben abrufen kann.'
               : openTasks.length > 0
@@ -1303,7 +1997,9 @@ export default function App() {
                 sender: 'jarvis',
                 text: msg,
                 timestamp: new Date().toISOString(),
-                ...(!token ? { actions: [{ type: 'connect_google', title: 'Google-Konto verbinden' }] } : {}),
+                actions: !token
+                  ? [{ type: 'connect_google', title: 'Google-Konto verbinden' }]
+                  : undefined,
               },
             ]);
             voiceApiRef.current.speakText(msg);
@@ -1406,21 +2102,18 @@ export default function App() {
         ) {
           try {
             if (lowerClean.includes('sperr') || lowerClean.includes('lock')) {
-              setActiveTab('android');
               const { androidUsb } = await import('./services/androidUsb');
               if (!androidUsb.getDeviceState()) androidUsb.connectVirtualDevice();
               await androidUsb.sendKeyevent(26, 'Power / Sperren');
               voiceApiRef.current.speakText('Smartphone wurde gesperrt.');
               return;
             } else if (lowerClean.includes('kamera')) {
-              setActiveTab('android');
               const { androidUsb } = await import('./services/androidUsb');
               if (!androidUsb.getDeviceState()) androidUsb.connectVirtualDevice();
               await androidUsb.launchApp('Kamera', 'com.android.camera');
               voiceApiRef.current.speakText('Kamera auf dem Smartphone geöffnet.');
               return;
             } else if (lowerClean.includes('screenshot')) {
-              setActiveTab('android');
               const { androidUsb } = await import('./services/androidUsb');
               if (!androidUsb.getDeviceState()) androidUsb.connectVirtualDevice();
               await androidUsb.takeScreenshot();
@@ -1433,8 +2126,11 @@ export default function App() {
               lowerClean.includes('android link') ||
               lowerClean.includes('handy verbinden')
             ) {
-              setActiveTab('android');
-              voiceApiRef.current.speakText('Android USB-Steuerung geöffnet.');
+              const { androidUsb } = await import('./services/androidUsb');
+              const dev = androidUsb.getDeviceState() || androidUsb.connectVirtualDevice();
+              voiceApiRef.current.speakText(
+                `Android-Gerät verbunden (${dev.productName}, Akku ${dev.batteryLevel}%).`
+              );
               return;
             }
           } catch (usbErr) {
@@ -1443,18 +2139,20 @@ export default function App() {
         }
 
         if (lowerClean === 'öffne e-mails' || lowerClean === 'öffne emails' || lowerClean === 'e-mail hub' || lowerClean === 'zeige e-mails') {
-          setActiveTab('emails');
-          voiceApiRef.current.speakText('E-Mail Hub geöffnet.');
+          handleTriggerAction({ type: 'check_emails' });
           return;
         }
         if (lowerClean === 'öffne kalender' || lowerClean === 'zeige kalender' || lowerClean === 'kalender öffnen') {
-          setActiveTab('calendar');
-          voiceApiRef.current.speakText('Kalenderansicht geöffnet.');
+          handleTriggerAction({ type: 'check_calendar' });
           return;
         }
         if (lowerClean === 'öffne aufgaben' || lowerClean === 'zeige aufgaben' || lowerClean === 'aufgaben öffnen') {
-          setActiveTab('tasks');
-          voiceApiRef.current.speakText('Aufgabenübersicht geöffnet.');
+          const openTasks = tasks.filter((t) => t.status === 'needsAction');
+          const msg =
+            openTasks.length > 0
+              ? `Du hast ${openTasks.length} offene Aufgaben: ${openTasks.slice(0, 3).map((t) => t.title).join(', ')}.`
+              : 'Aktuell sind keine offenen Aufgaben hinterlegt.';
+          voiceApiRef.current.speakText(msg);
           return;
         }
         if (
@@ -1469,8 +2167,12 @@ export default function App() {
           return;
         }
         if (lowerClean === 'öffne musik' || lowerClean === 'öffne youtube music') {
-          setActiveTab('music');
-          voiceApiRef.current.speakText('YouTube Music geöffnet.');
+          if (currentTrack) {
+            voiceApiRef.current.speakText(`Es läuft aktuell ${currentTrack.title} von ${currentTrack.artist}.`);
+          } else {
+            handlePlayMusicTrack(SNOWMAN_DEFAULT_TRACK, 38);
+            voiceApiRef.current.speakText('Ich starte deine Musikwiedergabe direkt im Hintergrund.');
+          }
           return;
         }
         if (
@@ -1481,13 +2183,135 @@ export default function App() {
           lowerClean === 'zeige chat' ||
           lowerClean === 'chat bereiche'
         ) {
-          setActiveTab('chat');
-          voiceApiRef.current.speakText('Google Chat Zentrale geöffnet.');
+          handleTriggerAction({ type: 'check_chat' });
+          return;
+        }
+        if (
+          lowerClean === 'öffne briefing' ||
+          lowerClean === 'briefing öffnen' ||
+          lowerClean === 'tagesbriefing' ||
+          lowerClean === 'öffne recherche' ||
+          lowerClean === 'recherche öffnen'
+        ) {
+          void planUserDay('Erstelle ein kurzes Tagesbriefing aus meinen Terminen, Aufgaben und E-Mails.', targetChatId, true);
+          return;
+        }
+        if (lowerClean === 'öffne website studio' || lowerClean === 'website studio') {
+          const latest = websiteVersions[websiteVersions.length - 1] || activeWebsiteRef.current;
+          if (latest) {
+            setStudioWebsite(latest);
+            voiceApiRef.current.speakText('Website Studio geöffnet.');
+          } else {
+            voiceApiRef.current.speakText('Es wurde noch keine Website erstellt.');
+          }
           return;
         }
         if (lowerClean === 'zurück zur zentrale' || lowerClean === 'öffne zentrale') {
           setActiveTab('core');
           voiceApiRef.current.speakText('Zurück in der Zentrale.');
+          return;
+        }
+        if (
+          lowerClean === 'iron man' ||
+          lowerClean === 'zeige iron man' ||
+          lowerClean === 'zeig iron man' ||
+          lowerClean === 'iron man hologramm' ||
+          lowerClean === 'mark 85' ||
+          lowerClean === 'zeige mark 85' ||
+          lowerClean === 'zeig mark 85'
+        ) {
+          setActiveTab('core');
+          setHologramMode('ironman');
+          voiceApiRef.current.speakText('Mark-85-Hologramm aktiviert.');
+          return;
+        }
+        if (
+          lowerClean === 'iron man hand' ||
+          lowerClean === 'mark 85 hand' ||
+          lowerClean === 'zeige die hand' ||
+          lowerClean === 'zeig die hand' ||
+          lowerClean === 'zeige hand' ||
+          lowerClean === 'repulsor hand'
+        ) {
+          setActiveTab('core');
+          setHologramMode('hand');
+          voiceApiRef.current.speakText('Mark-85-Hand-Hologramm aktiviert.');
+          return;
+        }
+        if (
+          lowerClean === 'iron man schuhe' ||
+          lowerClean === 'mark 85 schuhe' ||
+          lowerClean === 'zeige die schuhe' ||
+          lowerClean === 'zeig die schuhe' ||
+          lowerClean === 'zeige schuhe' ||
+          lowerClean === 'zeig schuhe' ||
+          lowerClean === 'flugstiefel'
+        ) {
+          setActiveTab('core');
+          setHologramMode('boots');
+          voiceApiRef.current.speakText('Mark-85-Schuhe aktiviert.');
+          return;
+        }
+        if (
+          lowerClean === 'arc reactor' ||
+          lowerClean === 'zeige arc reactor' ||
+          lowerClean === 'zeig arc reactor' ||
+          lowerClean === 'reaktor' ||
+          lowerClean === 'zeige reaktor'
+        ) {
+          setActiveTab('core');
+          setHologramMode('reactor');
+          voiceApiRef.current.speakText('Arc-Reactor-Hologramm aktiviert.');
+          return;
+        }
+        if (
+          lowerClean === 'zurück zur sphäre' ||
+          lowerClean === 'zeige sphäre' ||
+          lowerClean === 'zeig sphäre' ||
+          lowerClean === 'zeige den kreis' ||
+          lowerClean === 'zeig den kreis'
+        ) {
+          setActiveTab('core');
+          setHologramMode('sphere');
+          voiceApiRef.current.speakText('Sphäre aktiviert.');
+          return;
+        }
+        if (
+          lowerClean === 'nächstes hologramm' ||
+          lowerClean === 'hologramm wechseln' ||
+          lowerClean === 'nächste ansicht'
+        ) {
+          const idx = HOLOGRAM_SEQUENCE.indexOf(hologramModeRef.current);
+          const nextMode = HOLOGRAM_SEQUENCE[(idx + 1) % HOLOGRAM_SEQUENCE.length];
+          setActiveTab('core');
+          setHologramMode(nextMode);
+          const spokenMap: Record<HologramMode, string> = {
+            sphere: 'Sphäre',
+            ironman: 'Iron Man',
+            hand: 'Hand',
+            boots: 'Schuhe',
+            reactor: 'Arc Reactor',
+          };
+          voiceApiRef.current.speakText(`${spokenMap[nextMode]} aktiviert.`);
+          return;
+        }
+        if (
+          /^(?:starte?\s+)?(?:ein\s+)?(?:live-?\s*)?(?:sprachgespräch|voice\s+conversation|gesprächsmodus)(?:\s+(?:starten|öffnen|aktivieren))?$/i.test(
+            lowerClean
+          ) ||
+          lowerClean === 'lass uns reden' ||
+          lowerClean === 'öffne sprachgespräch'
+        ) {
+          setActiveTab('core');
+          liveVoiceActionsRef.current.start();
+          return;
+        }
+        if (
+          /^(?:beende|stoppe)\s+(?:das\s+)?(?:live-?\s*)?(?:sprachgespräch|gespräch)$/i.test(
+            lowerClean
+          )
+        ) {
+          liveVoiceActionsRef.current.stop();
           return;
         }
 
@@ -1660,14 +2484,28 @@ export default function App() {
           }
         }
 
-        // 4. Autonomous Direct Email Intent
+        // 4. Autonomous Direct Email Intent (never auto-send customer inquiries!)
         const emailAddressMatch = text.match(/([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/i);
+        const containsCustomerInquiryCue = /\b(?:kunden-?anfrage|preis|kosten|verfügbarkeit|zusammenarbeit|entwurf|nicht\s+senden)\b/i.test(
+          trimmedText
+        );
         const isEmailOrTextCommand =
-          Boolean(emailAddressMatch) ||
-          /^(?:sende|schick|schicke|schreib|verfasse)\s+(?:eine?\s+)?(?:e-?mail|mail)\b/i.test(text.trim()) ||
-          /(?:e-?mail|mail)\s+über\b/i.test(text.trim()) ||
-          /^(?:e-?mail|mail)\s+an\s+/i.test(text.trim()) ||
-          /(?:schick|sende|schreib).*(?:per\s+e-?mail|per\s+mail|als\s+e-?mail)/i.test(text.trim());
+          !containsCustomerInquiryCue &&
+          (Boolean(emailAddressMatch) ||
+            /^(?:sende|schick|schicke|schreib|verfasse)\s+(?:eine?\s+)?(?:e-?mail|mail)\b/i.test(text.trim()) ||
+            /(?:e-?mail|mail)\s+über\b/i.test(text.trim()) ||
+            /^(?:e-?mail|mail)\s+an\s+/i.test(text.trim()) ||
+            /(?:schick|sende|schreib).*(?:per\s+e-?mail|per\s+mail|als\s+e-?mail)/i.test(text.trim()));
+
+        if (containsCustomerInquiryCue && (Boolean(emailAddressMatch) || /(?:e-?mail|mail|anfrage|antwort)/i.test(trimmedText))) {
+          await executeKundenAnfrageInChat({
+            inquiryText: trimmedText,
+            senderEmail: emailAddressMatch ? emailAddressMatch[1].trim() : '',
+            targetChatId,
+            userDisplayText: trimmedText,
+          });
+          return;
+        }
 
         if (isEmailOrTextCommand) {
           let recipient = '';
@@ -1822,6 +2660,32 @@ export default function App() {
             // keep empty if expired; gmailConnected check below reflects real token state
           }
         }
+        let activeEvents = calendarEvents;
+        if (
+          liveToken &&
+          activeEvents.length === 0 &&
+          /(?:kalender|termin|heute|morgen|woche|tag|zeitplan|meeting)/i.test(trimmedText)
+        ) {
+          try {
+            activeEvents = await listCalendarEvents(7);
+            setCalendarEvents(activeEvents);
+          } catch {
+            // keep empty if unavailable
+          }
+        }
+        let activeTasks = tasks;
+        if (
+          liveToken &&
+          activeTasks.length === 0 &&
+          /(?:aufgabe|task|todo|to-do|erledigen|liste)/i.test(trimmedText)
+        ) {
+          try {
+            activeTasks = await listGoogleTasks();
+            setTasks(activeTasks);
+          } catch {
+            // keep empty if unavailable
+          }
+        }
         const stillHasToken = Boolean(await getAccessToken().catch(() => null));
         const workspaceContext = {
           gmailConnected: stillHasToken,
@@ -1836,13 +2700,13 @@ export default function App() {
             subject: e.subject,
             snippet: e.snippet,
           })),
-          upcomingEvents: calendarEvents.slice(0, 8).map((ev) => ({
+          upcomingEvents: activeEvents.slice(0, 8).map((ev) => ({
             title: ev.summary,
             start: ev.start,
             end: ev.end,
             location: ev.location,
           })),
-          activeTasks: tasks
+          activeTasks: activeTasks
             .filter((t) => t.status === 'needsAction')
             .slice(0, 10)
             .map((t) => (t.due ? `${t.title} (fällig: ${t.due})` : t.title)),
@@ -1860,7 +2724,12 @@ export default function App() {
         let streamInserted = false;
         let streamedSoFar = '';
 
-        const upsertStreamingBubble = (textContent: string, finalActions?: any[], shouldPersist = false) => {
+        const upsertStreamingBubble = (
+          textContent: string,
+          finalActions?: any[],
+          shouldPersist = false,
+          sources?: Array<{ title: string; uri: string }>
+        ) => {
           const clean = textContent.trim();
           if (!clean || /^\[SILENCE\]$/i.test(clean)) return;
           const base = messagesCacheRef.current.get(targetChatId) || [createInitialGreetingMessage()];
@@ -1875,12 +2744,18 @@ export default function App() {
                 text: clean,
                 timestamp: new Date().toISOString(),
                 ...(finalActions ? { actions: finalActions } : {}),
+                ...(sources?.length ? { sources } : {}),
               },
             ];
           } else {
             next = base.map((m) =>
               m.id === streamMsgId
-                ? { ...m, text: clean, ...(finalActions ? { actions: finalActions } : {}) }
+                ? {
+                    ...m,
+                    text: clean,
+                    ...(finalActions ? { actions: finalActions } : {}),
+                    ...(sources?.length ? { sources } : {}),
+                  }
                 : m
             );
           }
@@ -1906,19 +2781,30 @@ export default function App() {
 
         const wordCount = text.trim().split(/\s+/).filter(Boolean).length;
         const isSelfContainedCommand =
-          /^(?:wie\s+spät|welche\s+uhr|stell.*timer|mach.*musik|spiel.*song|schreib.*mail|erstell.*termin|neue\s+aufgabe)/i.test(
+          /^(?:wie\s+spät|welche\s+uhr|stell.*timer|mach.*musik|spiel.*song|schreib.*mail|erstell.*termin|trag.*termin|neue\s+aufgabe)/i.test(
             text.trim()
           );
         const hasVisualOrAmbiguousCue =
-          /(?:was\s+siehst|was\s+ist\s+(?:da|das|hier)|schau\s+(?:mal|dir)|guck\s+mal|erkennst\s+du|siehst\s+du|in\s+(?:der\s+)?kamera|vor\s+der\s+kamera|was\s+halte\s+ich|wie\s+seh(?:e)?\s+ich|beschreib|was\s+steht|lies\s+(?:mal|das)|kannst\s+du.*lesen|notfall|problem|fehler|hilf\s+mir|hilfe|versteh.*nicht|das\s+hier|das\s+da|hiermit|dieses\s+teil|das\s+ding|wofür\s+ist|was\s+bedeutet\s+das)/i.test(
+          /(?:was\s+siehst|was\s+ist\s+(?:da|das|hier)|schau\s+(?:mal|dir|auf|durch)|guck\s+(?:mal|auf)|erkennst\s+du|siehst\s+du|(?:in|vor|aus|auf|durch)\s+(?:der|die)\s+(?:kamera|kemera|webcam)|was\s+halte\s+ich|wie\s+seh(?:e)?\s+ich|beschreib|was\s+steht|lies\s+(?:mal|das)|kannst\s+du.*lesen|bildschirm|biltschirm|screen|desktop|monitor|notfall|problem|fehler|hilf\s+mir|hilfe|versteh.*nicht|das\s+hier|das\s+da|hiermit|dieses\s+teil|das\s+ding|wofür\s+ist|was\s+bedeutet\s+das)/i.test(
             text
           );
+        const asksCameraExplicitly =
+          /(?:was\s+siehst\s+du|(?:in|vor|aus|auf|durch)\s+(?:der|die)\s+(?:kamera|kemera|webcam)|was\s+halte\s+ich|wie\s+seh(?:e)?\s+ich|siehst\s+du\s+mich)/i.test(
+            text
+          );
+        if (asksCameraExplicitly && !isCameraEnabledRef.current && !isSilentBackgroundTrigger) {
+          setIsCameraAutoInit(false);
+          setIsCameraEnabled(true);
+        }
         const wantsCameraFrame =
           isCameraEnabledRef.current &&
           !isSilentBackgroundTrigger &&
           !isSelfContainedCommand &&
           (hasVisualOrAmbiguousCue || wordCount <= 5);
         const capturedImageBase64 = wantsCameraFrame ? cameraCaptureRef.current?.() || undefined : undefined;
+        const wantsScreenFrame =
+          isScreenSharedRef.current && !isSilentBackgroundTrigger && !isSelfContainedCommand;
+        const capturedScreenBase64 = wantsScreenFrame ? captureScreenFrameJpegBase64() || undefined : undefined;
 
         const res = await fetch('/api/gemini/chat-stream', {
           method: 'POST',
@@ -1943,8 +2829,9 @@ export default function App() {
               (personalityRef.current.formality === 'du' ? 'Chef' : 'Sie'),
             voiceName: voiceApiRef.current.voiceName,
             ...(capturedImageBase64 ? { imageBase64: capturedImageBase64 } : {}),
+            ...(capturedScreenBase64 ? { screenImageBase64: capturedScreenBase64 } : {}),
           }),
-          signal: AbortSignal.timeout(35000),
+          signal: AbortSignal.timeout(45000),
         });
 
         let data: any = {};
@@ -2047,12 +2934,44 @@ export default function App() {
           return;
         }
 
+        const blueprintAction = !isSystemEvent
+          ? actionsList.find((a: any) => {
+              const t = String(a?.type || '').toLowerCase().trim();
+              return t === 'create_blueprint' || t === 'generate_blueprint' || t === 'blueprint';
+            })
+          : null;
+        if (blueprintAction) {
+          removeStreamingBubbleIfAny();
+          const bpPrompt = blueprintAction.payload?.prompt || trimmedText;
+          const isUpdate = Boolean(blueprintAction.payload?.isUpdate) && Boolean(activeBlueprintRef.current);
+          void generateOrUpdateBlueprint(bpPrompt, isUpdate, targetChatId);
+          return;
+        }
+
         const planDayAction = !isSystemEvent
           ? actionsList.find((a: any) => String(a?.type || '').toLowerCase().trim() === 'plan_day')
           : null;
         if (planDayAction) {
           removeStreamingBubbleIfAny();
           void planUserDay(planDayAction.payload?.prompt || trimmedText, targetChatId, false);
+          return;
+        }
+
+        const kundenAnfrageAction = !isSystemEvent
+          ? actionsList.find((a: any) => String(a?.type || '').toLowerCase().trim() === 'kunden_anfrage')
+          : null;
+        if (kundenAnfrageAction) {
+          removeStreamingBubbleIfAny();
+          void executeKundenAnfrageInChat({
+            inquiryText: kundenAnfrageAction.payload?.inquiryText || trimmedText,
+            senderName: kundenAnfrageAction.payload?.senderName,
+            senderEmail: kundenAnfrageAction.payload?.senderEmail,
+            subject: kundenAnfrageAction.payload?.subject,
+            clarificationAnswer: kundenAnfrageAction.payload?.clarificationAnswer,
+            previousDraft: kundenAnfrageAction.payload?.previousDraft,
+            changeInstruction: kundenAnfrageAction.payload?.changeInstruction,
+            targetChatId,
+          });
           return;
         }
 
@@ -2140,6 +3059,38 @@ export default function App() {
                 setIsCameraAutoInit(false);
                 const nextCam = typeof act.payload?.enabled === 'boolean' ? act.payload.enabled : !isCameraEnabledRef.current;
                 setIsCameraEnabled(nextCam);
+                liveVoiceCameraSyncRef.current(nextCam);
+                playJarvisActionComplete();
+              } else if (actType === 'toggle_screen_share') {
+                const wantEnable = typeof act.payload?.enabled === 'boolean' ? act.payload.enabled : !isScreenSharedRef.current;
+                if (wantEnable) {
+                  void startScreenShare();
+                } else {
+                  stopScreenShare();
+                }
+              } else if (actType === 'create_event') {
+                handleTriggerAction(act);
+              } else if (actType === 'open_emails' || actType === 'check_emails' || actType === 'refresh_emails') {
+                handleTriggerAction({ type: 'check_emails' });
+              } else if (actType === 'open_calendar' || actType === 'check_calendar' || actType === 'refresh_calendar') {
+                handleTriggerAction({ type: 'check_calendar' });
+              } else if (actType === 'open_chat' || actType === 'check_chat' || actType === 'refresh_chat') {
+                handleTriggerAction({ type: 'check_chat' });
+              } else if (actType === 'open_tasks' || actType === 'open_music' || actType === 'open_android' || actType === 'open_briefing') {
+                playJarvisActionComplete();
+              } else if (actType === 'open_website_studio') {
+                const latest = websiteVersions[websiteVersions.length - 1] || activeWebsiteRef.current;
+                if (latest) {
+                  setStudioWebsite(latest);
+                  playJarvisActionComplete();
+                }
+              } else if (actType === 'open_learning') {
+                if (act.payload?.tab) {
+                  setLearningInitialTab(act.payload.tab as LearningVaultTab);
+                } else {
+                  setLearningInitialTab('personality');
+                }
+                setActiveTab('learning');
                 playJarvisActionComplete();
               } else if (actType === 'clear_chat') {
                 removeStreamingBubbleIfAny();
@@ -2158,10 +3109,20 @@ export default function App() {
           return (
             t !== 'set_personality' &&
             t !== 'save_preference' &&
-            t !== 'toggle_camera'
+            t !== 'toggle_camera' &&
+            t !== 'toggle_screen_share' &&
+            t !== 'open_emails' &&
+            t !== 'open_calendar' &&
+            t !== 'open_tasks' &&
+            t !== 'open_music' &&
+            t !== 'open_chat' &&
+            t !== 'open_android' &&
+            t !== 'open_briefing' &&
+            t !== 'open_hub'
           );
         });
-        upsertStreamingBubble(replyText, uiActions, true);
+        const webSources = Array.isArray(data.sources) ? data.sources.slice(0, 5) : undefined;
+        upsertStreamingBubble(replyText, uiActions, true, webSources);
 
         voiceApiRef.current.speakText(
           speechVersion,
@@ -2196,9 +3157,13 @@ export default function App() {
       handlePersonalityChange,
       startCountdownTimer,
       generateOrUpdateWebsite,
+      generateOrUpdateBlueprint,
       planUserDay,
+      executeKundenAnfrageInChat,
       appendMessagesToChat,
       persistChatSnapshot,
+      startScreenShare,
+      stopScreenShare,
     ]
   );
 
@@ -2220,6 +3185,132 @@ export default function App() {
     setIsThinking: voice.setIsThinking,
     updateVoiceProfile: voice.updateVoiceProfile,
     voiceName: voice.voiceProfile.voiceName,
+  };
+
+  // Real-Time Bidirectional Gemini Live Voice Conversation
+  const liveVoice = useLiveVoiceConversation({
+    onBeforeStart: () => {
+      if (voice.isSpeaking) {
+        voice.stopSpeaking();
+      }
+      if (voice.isAlwaysListening) {
+        wasAlwaysListeningBeforeLiveRef.current = true;
+        void voice.toggleAlwaysListening();
+      } else {
+        wasAlwaysListeningBeforeLiveRef.current = false;
+        if (voice.isListening || voice.isRecordingFallback) {
+          voice.stopListening();
+        }
+      }
+    },
+    getStartContext: () => {
+      const targetChatId = activeChatIdRef.current;
+      const recentMsgs = (messagesCacheRef.current.get(targetChatId) || []).slice(-6);
+      const userFirstName =
+        userRef.current?.displayName?.split(' ')[0] ||
+        (personalityRef.current.formality === 'du' ? 'Chef' : 'Sie');
+      return {
+        voiceName: voice.voiceProfile.voiceName,
+        personality: personalityRef.current,
+        memories: memoriesRef.current.slice(0, 15).map((m) => ({
+          text: m.text,
+          category: m.category,
+        })),
+        workspaceContext: {
+          gmailConnected: hasWorkspaceTokenRef.current,
+          emailsLoadedCount: emails.length,
+          unreadEmailsCount: emails.filter((e) => e.isUnread).length,
+          topEmails: emails.slice(0, 5).map((e) => ({
+            from: e.senderName,
+            subject: e.subject,
+            snippet: e.snippet,
+          })),
+          upcomingEvents: calendarEventsRef.current.slice(0, 6).map((ev) => ({
+            title: ev.summary,
+            start: ev.start,
+            end: ev.end,
+          })),
+          activeTasks: tasks
+            .filter((t) => t.status === 'needsAction')
+            .slice(0, 8)
+            .map((t) => (t.due ? `${t.title} (fällig: ${t.due})` : t.title)),
+        },
+        activeWebsiteContext: activeWebsiteRef.current
+          ? { title: activeWebsiteRef.current.title, summary: activeWebsiteRef.current.summary }
+          : null,
+        userName: userFirstName,
+        history: recentMsgs.map((m) => ({
+          role: m.sender === 'user' ? 'user' : 'assistant',
+          text: m.text,
+        })),
+      };
+    },
+    captureCameraFrame: () => (isCameraEnabledRef.current ? cameraCaptureRef.current?.() || null : null),
+    captureScreenFrame: () => (isScreenSharedRef.current ? captureScreenFrameJpegBase64() || null : null),
+    isScreenShared,
+    defaultCameraShared: isCameraEnabledRef.current,
+    onTurnCommitted: ({ userText, jarvisText, sources }) => {
+      const targetChatId = activeChatIdRef.current;
+      const toAppend: ChatMessage[] = [];
+      if (userText) {
+        toAppend.push({
+          id: createUniqueMessageId('msg'),
+          sender: 'user',
+          text: userText,
+          timestamp: new Date().toISOString(),
+        });
+      }
+      if (jarvisText) {
+        toAppend.push({
+          id: createUniqueMessageId('jarvis-live'),
+          sender: 'jarvis',
+          text: jarvisText,
+          timestamp: new Date().toISOString(),
+          ...(sources?.length ? { sources } : {}),
+        });
+      }
+      if (toAppend.length > 0) {
+        appendMessagesToChat(targetChatId, toAppend);
+      }
+    },
+    onAction: (act) => {
+      liveActionHandlerRef.current(act);
+    },
+  });
+
+  liveVoiceActiveRef.current = liveVoice.isActive;
+  liveVoiceCameraSyncRef.current = (enabled?: boolean) => {
+    liveVoice.toggleCameraShared(enabled);
+  };
+
+  const startLiveVoiceCoordinated = useCallback(() => {
+    void liveVoice.startConversation();
+  }, [liveVoice]);
+
+  const stopLiveVoiceCoordinated = useCallback(() => {
+    liveVoice.stopConversation();
+    if (wasAlwaysListeningBeforeLiveRef.current) {
+      wasAlwaysListeningBeforeLiveRef.current = false;
+      window.setTimeout(() => {
+        if (!voice.isAlwaysListening) {
+          void voice.toggleAlwaysListening();
+        }
+      }, 180);
+    }
+  }, [liveVoice, voice]);
+
+  const toggleLiveVoiceCoordinated = useCallback(() => {
+    if (liveVoice.isActive) {
+      stopLiveVoiceCoordinated();
+    } else {
+      startLiveVoiceCoordinated();
+    }
+  }, [liveVoice.isActive, startLiveVoiceCoordinated, stopLiveVoiceCoordinated]);
+
+  liveVoiceActionsRef.current = {
+    start: startLiveVoiceCoordinated,
+    stop: stopLiveVoiceCoordinated,
+    toggle: toggleLiveVoiceCoordinated,
   };
 
   // Subscribe to Android USB telemetry and emit proactive [SYSTEM_EVENT] triggers (e.g. battery <= 15%)
@@ -2289,17 +3380,18 @@ export default function App() {
     };
   }, []);
 
-  // Keyboard shortcut: Escape stops speech or recording
+  // Keyboard shortcut: Escape stops speech, interrupts live output, or stops recording
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if (liveVoice.isAiSpeaking) liveVoice.interruptOutput();
         if (voice.isSpeaking) voice.stopSpeaking();
         if (voice.isListening || voice.isRecordingFallback) voice.stopListening();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [voice]);
+  }, [liveVoice, voice]);
 
   // Action dispatcher from chat proposals ("Vorgeschlagene System-Aktionen")
   const handleTriggerAction = (act: any) => {
@@ -2336,10 +3428,7 @@ export default function App() {
               sender: 'jarvis',
               text: summaryText,
               timestamp: new Date().toISOString(),
-              actions: [
-                { type: 'open_emails', title: 'E-Mail Hub öffnen' },
-                { type: 'compose_email', title: 'Neue E-Mail verfassen' },
-              ],
+              actions: [{ type: 'compose_email', title: 'Neue E-Mail verfassen' }],
             },
           ]);
         } catch (err) {
@@ -2378,7 +3467,6 @@ export default function App() {
               sender: 'jarvis',
               text: summaryText,
               timestamp: new Date().toISOString(),
-              actions: [{ type: 'open_calendar', title: 'Kalenderansicht öffnen' }],
             },
           ]);
         } catch (err) {
@@ -2467,29 +3555,69 @@ export default function App() {
         },
       });
     } else if (type === 'create_event') {
-      const summary = act.payload?.summary || act.title || 'Neuer Termin';
-      const startIso = act.payload?.startDateTime || new Date(Date.now() + 3600000).toISOString();
-      const endIso = act.payload?.endDateTime || new Date(new Date(startIso).getTime() + 3600000).toISOString();
+      const summary = String(act.payload?.summary || act.title || 'Neuer Termin').trim();
+      const rawStart = String(act.payload?.startDateTime || '').trim();
+      const parsedStartMs = rawStart ? Date.parse(rawStart.replace(' ', 'T')) : NaN;
+      const startIso = rawStart && !Number.isNaN(parsedStartMs)
+        ? rawStart.replace(' ', 'T')
+        : new Date(Date.now() + 3600000).toISOString();
+      const rawEnd = String(act.payload?.endDateTime || '').trim();
+      const parsedEndMs = rawEnd ? Date.parse(rawEnd.replace(' ', 'T')) : NaN;
+      const baseStartMs = !Number.isNaN(Date.parse(startIso)) ? Date.parse(startIso) : Date.now() + 3600000;
+      const endIso = rawEnd && !Number.isNaN(parsedEndMs)
+        ? rawEnd.replace(' ', 'T')
+        : new Date(baseStartMs + 3600000).toISOString();
+      const description = typeof act.payload?.description === 'string' ? act.payload.description.trim() : undefined;
+      const location = typeof act.payload?.location === 'string' ? act.payload.location.trim() : undefined;
+
+      const formatDe = (iso: string) => {
+        const d = new Date(iso);
+        if (Number.isNaN(d.getTime())) return iso;
+        return d.toLocaleString('de-DE', {
+          timeZone: 'Europe/Berlin',
+          dateStyle: 'medium',
+          timeStyle: 'short',
+        });
+      };
 
       setConfirmationReq({
         type: 'create_event',
-        title: 'Vorgeschlagenen Termin eintragen',
-        description: `Jarvis schlägt vor, folgenden Termin im Kalender anzulegen:`,
+        title: 'Kalendertermin eintragen',
+        description: 'Soll J.A.R.V.I.S. diesen Termin in deinem Google Kalender anlegen?',
         details: {
           Titel: summary,
-          Beginn: startIso,
-          Ende: endIso,
+          Beginn: formatDe(startIso),
+          Ende: formatDe(endIso),
+          ...(location ? { Ort: location } : {}),
+          ...(description ? { Notiz: description } : {}),
         },
         onConfirm: async () => {
+          const token = await getAccessToken();
+          if (!token) {
+            throw new Error('Bitte melde dich zuerst oben links im Menü mit Google an, um Termine einzutragen.');
+          }
           const { createCalendarEvent } = await import('./services/calendar');
           await createCalendarEvent({
             summary,
             startDateTime: startIso,
             endDateTime: endIso,
+            description,
+            location,
           });
+          addActionLog('calendar_created', `Termin eingetragen: "${summary}" (${formatDe(startIso)})`);
+          setActionLogs(loadActionLogs());
           playJarvisActionComplete();
-          voice.speakText(`Termin "${summary}" wurde im Kalender eingetragen, Sir.`);
-          loadWorkspaceData();
+          const confirmText = `Termin "${summary}" am ${formatDe(startIso)} wurde in deinem Google Kalender eingetragen.`;
+          voice.speakText(confirmText);
+          appendMessagesToChat(targetChatId, [
+            {
+              id: createUniqueMessageId('jarvis-cal'),
+              sender: 'jarvis',
+              text: confirmText,
+              timestamp: new Date().toISOString(),
+            },
+          ]);
+          void loadWorkspaceData();
         },
       });
     } else if (type === 'create_task') {
@@ -2514,7 +3642,6 @@ export default function App() {
               sender: 'jarvis',
               text: `Aufgabe **„${taskTitle}“** wurde in Google Tasks gespeichert, Sir.`,
               timestamp: new Date().toISOString(),
-              actions: [{ type: 'open_tasks', title: 'Aufgaben ansehen' }],
             },
           ]);
         } catch (err) {
@@ -2560,25 +3687,20 @@ export default function App() {
     } else if (type === 'clear_chat') {
       handleClearChat();
       voice.speakText('Chatverlauf bereinigt, Sir.');
-    } else if (type === 'open_android') {
-      setActiveTab('android');
-      voice.speakText('Android USB-Steuerungszentrale geöffnet, Sir.');
-    } else if (type === 'open_music') {
-      setActiveTab('music');
-      voice.speakText('YouTube Music geöffnet, Sir.');
     } else if (type === 'open_emails') {
-      setActiveTab('emails');
-      voice.speakText('E-Mail Hub geöffnet, Sir.');
+      handleTriggerAction({ type: 'check_emails' });
     } else if (type === 'open_calendar') {
-      setActiveTab('calendar');
-      voice.speakText('Kalenderansicht geöffnet, Sir.');
+      handleTriggerAction({ type: 'check_calendar' });
     } else if (type === 'open_tasks') {
-      setActiveTab('tasks');
-      voice.speakText('Aufgabenübersicht geöffnet, Sir.');
-    } else if (type === 'open_chat') {
-      setActiveTab('chat');
-      voice.speakText('Google Chat Zentrale geöffnet, Sir.');
-    } else if (type === 'refresh_chat' || type === 'check_chat') {
+      const openTasks = tasks.filter((t) => t.status === 'needsAction');
+      voice.speakText(
+        openTasks.length > 0
+          ? `Sie haben ${openTasks.length} offene Aufgaben: ${openTasks.slice(0, 3).map((t) => t.title).join(', ')}.`
+          : 'Alle Aufgaben sind erledigt, Sir.'
+      );
+    } else if (type === 'open_android' || type === 'open_music') {
+      playJarvisActionComplete();
+    } else if (type === 'open_chat' || type === 'refresh_chat' || type === 'check_chat') {
       (async () => {
         try {
           const { listChatSpaces } = await import('./services/googleChat');
@@ -2596,7 +3718,6 @@ export default function App() {
               sender: 'jarvis',
               text: summaryText,
               timestamp: new Date().toISOString(),
-              actions: [{ type: 'open_chat', title: 'Google Chat öffnen' }],
             },
           ]);
         } catch (err: any) {
@@ -2606,7 +3727,6 @@ export default function App() {
               sender: 'jarvis',
               text: err?.message || 'Google Chat konnte nicht abgerufen werden.',
               timestamp: new Date().toISOString(),
-              actions: [{ type: 'open_chat', title: 'Google Chat Zentrale öffnen' }],
             },
           ]);
         }
@@ -2659,27 +3779,234 @@ export default function App() {
       if (sitePrompt) {
         generateOrUpdateWebsite(sitePrompt, Boolean(act.payload?.isUpdate) && Boolean(activeWebsite), false, targetChatId);
       }
+    } else if (type === 'create_blueprint' || type === 'generate_blueprint') {
+      const bpPrompt = act.payload?.prompt || act.description || act.title || '';
+      if (bpPrompt) {
+        void generateOrUpdateBlueprint(
+          bpPrompt,
+          Boolean(act.payload?.isUpdate) && Boolean(activeBlueprintRef.current),
+          targetChatId
+        );
+      }
+    } else if (type === 'open_blueprint_studio') {
+      setIsBlueprintStudioOpen(true);
+      voice.speakText('Bauplan-Studio geöffnet.');
     } else if (type === 'connect_google') {
       void handleLogin();
     } else if (type === 'open_learning') {
+      if (act.payload?.tab) {
+        setLearningInitialTab(act.payload.tab as LearningVaultTab);
+      } else {
+        setLearningInitialTab('personality');
+      }
       setActiveTab('learning');
-      voice.speakText('Vorlieben und Gedächtnis geöffnet.');
+      voice.speakText('Vorlieben und Skills geöffnet.');
+    } else if (type === 'kunden_anfrage') {
+      void executeKundenAnfrageInChat({
+        inquiryText: act.payload?.inquiryText || act.description || act.title || '',
+        senderName: act.payload?.senderName,
+        senderEmail: act.payload?.senderEmail,
+        subject: act.payload?.subject,
+        clarificationAnswer: act.payload?.clarificationAnswer,
+        previousDraft: act.payload?.previousDraft,
+        changeInstruction: act.payload?.changeInstruction,
+        targetChatId,
+      });
     } else if (type === 'toggle_camera') {
       setIsCameraAutoInit(false);
       const nextCam = typeof act.payload?.enabled === 'boolean' ? act.payload.enabled : !isCameraEnabledRef.current;
       setIsCameraEnabled(nextCam);
+      liveVoiceCameraSyncRef.current(nextCam);
       playJarvisActionComplete();
+    } else if (type === 'toggle_screen_share') {
+      const wantEnable = typeof act.payload?.enabled === 'boolean' ? act.payload.enabled : !isScreenSharedRef.current;
+      if (wantEnable) {
+        void startScreenShare();
+      } else {
+        stopScreenShare();
+      }
+    } else if (type === 'open_briefing') {
+      void planUserDay('Erstelle ein kompaktes Tagesbriefing', targetChatId, false);
+    } else if (type === 'open_website_studio') {
+      const latest = websiteVersions[websiteVersions.length - 1] || activeWebsiteRef.current;
+      if (latest) {
+        setStudioWebsite(latest);
+        voice.speakText('Website Studio geöffnet.');
+      }
     } else if (type === 'plan_day') {
       void planUserDay(act.payload?.prompt || 'Plane meinen Tag', targetChatId, false);
     } else if (type === 'save_day_plan_to_calendar') {
       const blocks = Array.isArray(act.payload?.blocks) ? (act.payload.blocks as DayPlanBlock[]) : dayPlan?.blocks || [];
       handleSaveDayPlanToCalendar(blocks);
+    } else if (type === 'open_hub') {
+      const hub = String(act.payload?.hub || '').toLowerCase().trim();
+      if (hub === 'emails') {
+        handleTriggerAction({ type: 'check_emails' });
+      } else if (hub === 'calendar') {
+        handleTriggerAction({ type: 'check_calendar' });
+      } else if (hub === 'chat') {
+        handleTriggerAction({ type: 'check_chat' });
+      } else if (hub === 'learning') {
+        setActiveTab('learning');
+      } else {
+        setActiveTab('core');
+      }
+    } else if (type === 'set_voice') {
+      const validVoices = ['Charon', 'Fenrir', 'Puck', 'Kore', 'Zephyr'] as const;
+      const requestedVoice = act.payload?.voiceName;
+      const safeVoice = validVoices.includes(requestedVoice) ? requestedVoice : undefined;
+      const styleDesc =
+        typeof act.payload?.styleDescription === 'string' && act.payload.styleDescription.trim()
+          ? act.payload.styleDescription.trim()
+          : undefined;
+      voiceApiRef.current.updateVoiceProfile({
+        ...(safeVoice ? { voiceName: safeVoice } : {}),
+        ...(styleDesc ? { styleDescription: styleDesc } : {}),
+      });
+      addActionLog('memory_learned', `Stimmprofil aktualisiert (${safeVoice || voiceApiRef.current.voiceName})`);
+      setActionLogs(loadActionLogs());
+      playJarvisActionComplete();
+    } else if (type === 'set_personality') {
+      const nextPrefs = normalizePersonalityConfig({
+        ...personalityRef.current,
+        ...(typeof act.payload?.humor === 'number' ? { humor: act.payload.humor } : {}),
+        ...(typeof act.payload?.sarcasm === 'number' ? { sarcasm: act.payload.sarcasm } : {}),
+        ...(act.payload?.responseLength ? { responseLength: act.payload.responseLength } : {}),
+        ...(act.payload?.formality ? { formality: act.payload.formality } : {}),
+      });
+      handlePersonalityChange(nextPrefs);
+      addActionLog(
+        'memory_learned',
+        `Tonfall angepasst (Humor ${nextPrefs.humor}%, Sarkasmus ${nextPrefs.sarcasm}%, ${nextPrefs.responseLength}, ${nextPrefs.formality})`
+      );
+      setActionLogs(loadActionLogs());
+      playJarvisActionComplete();
+    } else if (type === 'save_preference') {
+      const prefText =
+        typeof act.payload?.preferenceText === 'string'
+          ? act.payload.preferenceText.trim()
+          : '';
+      if (prefText) {
+        const rawCat = act.payload?.category;
+        const savedMem = addMemory(prefText, rawCat || 'Kommunikation', 'Gespräch', 96);
+        const updatedMems = loadMemories();
+        setMemories(updatedMems);
+        memoriesRef.current = updatedMems;
+        if (userRef.current) {
+          saveAccountMemory(userRef.current, savedMem).catch((err) =>
+            console.warn('Firestore memory sync warning:', err)
+          );
+        }
+        addActionLog('memory_learned', `Vorliebe gemerkt: "${savedMem.text}"`);
+        setActionLogs(loadActionLogs());
+        playJarvisActionComplete();
+      }
     } else {
       const promptFallback = act.description ? `${act.title}: ${act.description}` : act.title;
       if (promptFallback) {
         processUserQuery(promptFallback);
       }
     }
+  };
+
+  liveActionHandlerRef.current = (act: any) => {
+    const t = String(act?.type || '').toLowerCase().trim();
+    const targetChatId = activeChatIdRef.current;
+    if (t === 'set_timer') {
+      const mins = Number(act.payload?.minutes || 0);
+      const secs = Number(act.payload?.seconds || 0);
+      const totalSec = Math.max(1, Math.round(mins * 60 + secs));
+      startCountdownTimer(totalSec, act.payload?.label, targetChatId);
+      addActionLog('task_created', `Timer gestellt (${totalSec} Sekunden)`);
+      setActionLogs(loadActionLogs());
+      return;
+    }
+    if (t === 'play_music') {
+      const q = String(act.payload?.query || act.payload?.trackTitle || '').trim();
+      if (q) {
+        void searchYouTubeMusic(q, 1).then((results) => {
+          if (results?.length) handlePlayMusicTrack(results[0]);
+        });
+      }
+      return;
+    }
+    if (t === 'create_task') {
+      const taskTitle = String(act.payload?.taskTitle || act.payload?.title || '').trim();
+      if (taskTitle) {
+        void handleAddTask(taskTitle);
+      }
+      return;
+    }
+    if (t === 'clear_chat') {
+      handleClearChat();
+      return;
+    }
+    if (t === 'enable_power_saver') {
+      void import('./services/androidUsb').then(async ({ androidUsb }) => {
+        await androidUsb.enablePowerSaver(true);
+        playJarvisActionComplete();
+      });
+      return;
+    }
+    if (t === 'launch_android_app') {
+      const appName = act.payload?.appName || act.title || 'App';
+      void import('./services/androidUsb').then(async ({ androidUsb }) => {
+        if (!androidUsb.getDeviceState()) androidUsb.connectVirtualDevice();
+        const pkg = act.payload?.packageName || androidUsb.resolvePackageName(appName);
+        await androidUsb.launchApp(appName, pkg);
+        playJarvisActionComplete();
+      });
+      return;
+    }
+    if (t === 'open_emails' || t === 'check_emails' || t === 'refresh_emails') {
+      handleTriggerAction({ type: 'check_emails' });
+      return;
+    }
+    if (t === 'open_calendar' || t === 'check_calendar' || t === 'refresh_calendar') {
+      handleTriggerAction({ type: 'check_calendar' });
+      return;
+    }
+    if (t === 'open_chat' || t === 'check_chat' || t === 'refresh_chat') {
+      handleTriggerAction({ type: 'check_chat' });
+      return;
+    }
+    if (t === 'open_tasks' || t === 'open_music' || t === 'open_android' || t === 'open_briefing') {
+      return;
+    }
+    if (t === 'create_blueprint' || t === 'generate_blueprint') {
+      const bpPrompt = act.payload?.prompt || act.description || act.title || '';
+      if (bpPrompt) {
+        void generateOrUpdateBlueprint(
+          bpPrompt,
+          Boolean(act.payload?.isUpdate) && Boolean(activeBlueprintRef.current),
+          targetChatId
+        );
+      }
+      return;
+    }
+    if (t === 'open_blueprint_studio') {
+      setIsBlueprintStudioOpen(true);
+      return;
+    }
+    if (t === 'toggle_camera') {
+      setIsCameraAutoInit(false);
+      const nextCam = typeof act.payload?.enabled === 'boolean' ? act.payload.enabled : !isCameraEnabledRef.current;
+      setIsCameraEnabled(nextCam);
+      liveVoiceCameraSyncRef.current(nextCam);
+      playJarvisActionComplete();
+      return;
+    }
+    if (t === 'toggle_screen_share') {
+      const wantEnable = typeof act.payload?.enabled === 'boolean' ? act.payload.enabled : !isScreenSharedRef.current;
+      if (wantEnable) {
+        void startScreenShare();
+      } else {
+        stopScreenShare();
+      }
+      return;
+    }
+    if (t === 'open_learning') { setActiveTab('learning'); return; }
+    handleTriggerAction(act);
   };
 
   // Run autonomous Gemini Email Triage & Emergency Monitor
@@ -2699,6 +4026,13 @@ export default function App() {
             snippet: e.snippet,
           })),
           userPreferences: memories.map((m) => m.text),
+          userMd: userMdRef.current,
+          calendarConnected: hasWorkspaceTokenRef.current,
+          calendarEvents: calendarEventsRef.current.slice(0, 20).map((ev) => ({
+            summary: ev.summary,
+            start: ev.start,
+            end: ev.end,
+          })),
         }),
       });
 
@@ -2722,6 +4056,11 @@ export default function App() {
               suggestedReply: triageInfo.suggestedReply,
               actionItem: triageInfo.actionItem,
               meetingDetected: triageInfo.meetingDetected,
+              isCustomerInquiry: triageInfo.isCustomerInquiry,
+              inquiryStatus: triageInfo.inquiryStatus,
+              matchedOffer: triageInfo.matchedOffer,
+              clarificationQuestion: triageInfo.clarificationQuestion,
+              proposedSlot: triageInfo.proposedSlot,
             };
           })
         );
@@ -2802,10 +4141,14 @@ export default function App() {
     }
   };
 
-  // Tasks actions
-  const handleAddTask = async (title: string) => {
+  // Tasks & Email actions
+  const handleAddTask = async (title: string, opts?: { notes?: string; due?: string }) => {
     try {
-      const newTask = await createGoogleTask({ title });
+      const newTask = await createGoogleTask({
+        title,
+        notes: opts?.notes,
+        due: opts?.due,
+      });
       setTasks((prev) => [newTask, ...prev]);
       addActionLog('task_created', `Aufgabe erstellt: "${title}"`);
       setActionLogs(loadActionLogs());
@@ -2813,6 +4156,19 @@ export default function App() {
     } catch (err) {
       console.error(err);
     }
+  };
+
+  const handleMarkEmailRead = async (emailId: string) => {
+    await markEmailAsRead(emailId);
+    setEmails((prev) => prev.map((e) => (e.id === emailId ? { ...e, isUnread: false } : e)));
+  };
+
+  const handleArchiveEmail = async (emailId: string) => {
+    await archiveEmail(emailId);
+    setEmails((prev) => prev.filter((e) => e.id !== emailId));
+    addActionLog('email_triaged', 'E-Mail archiviert');
+    setActionLogs(loadActionLogs());
+    playJarvisActionComplete();
   };
 
   const handleToggleTask = async (id: string, currentStatus: 'needsAction' | 'completed') => {
@@ -2828,6 +4184,20 @@ export default function App() {
       setTasks((prev) =>
         prev.map((t) => (t.id === id ? { ...t, status: currentStatus } : t))
       );
+    }
+  };
+
+  const handleDeleteTask = async (id: string) => {
+    const previousTasks = tasks;
+    setTasks((prev) => prev.filter((t) => t.id !== id));
+    try {
+      await deleteGoogleTask(id);
+      addActionLog('task_created', 'Aufgabe gelöscht');
+      setActionLogs(loadActionLogs());
+      playJarvisActionComplete();
+    } catch (err) {
+      console.error('Delete task error:', err);
+      setTasks(previousTasks);
     }
   };
 
@@ -2848,12 +4218,26 @@ export default function App() {
         isCameraEnabled={isCameraEnabled}
         onToggleCamera={(next) => {
           setIsCameraAutoInit(false);
-          setIsCameraEnabled((prev) => (typeof next === 'boolean' ? next : !prev));
+          const resolved = typeof next === 'boolean' ? next : !isCameraEnabledRef.current;
+          setIsCameraEnabled(resolved);
+          liveVoiceCameraSyncRef.current(resolved);
         }}
+        isScreenShared={isScreenShared}
+        onToggleScreenShare={toggleScreenShare}
+        isAlwaysListening={voice.isAlwaysListening}
+        isSpeaking={voice.isSpeaking}
+        onToggleAlwaysListening={voice.toggleAlwaysListening}
+        onStopSpeaking={voice.stopSpeaking}
         onSelectChat={handleSelectChat}
         onNewChat={handleNewChat}
         onDeleteChat={handleDeleteChat}
-        onOpenLearning={() => setActiveTab('learning')}
+        isLiveVoiceActive={liveVoice.isActive}
+        onToggleLiveVoice={toggleLiveVoiceCoordinated}
+        onOpenBlueprints={() => setIsBlueprintStudioOpen(true)}
+        onOpenLearning={() => {
+          setLearningInitialTab('personality');
+          setActiveTab('learning');
+        }}
         onLogin={handleLogin}
         onLogout={handleLogout}
       />
@@ -2862,19 +4246,23 @@ export default function App() {
       {activeTab === 'core' ? (
         <main className="w-full h-screen flex items-center justify-center overflow-hidden">
           <ArcReactorCore
-            isListening={voice.isListening}
-            isAlwaysListening={voice.isAlwaysListening}
-            isSpeaking={voice.isSpeaking}
-            isThinking={voice.isThinking}
-            audioLevel={voice.audioLevel}
-            interimTranscript={voice.interimTranscript}
+            isListening={liveVoice.isActive ? !liveVoice.isMicMuted && !liveVoice.isAiSpeaking : voice.isListening}
+            isAlwaysListening={liveVoice.isActive || voice.isAlwaysListening}
+            isSpeaking={liveVoice.isActive ? liveVoice.isAiSpeaking : voice.isSpeaking}
+            isThinking={liveVoice.isActive ? liveVoice.status === 'connecting' || Boolean(liveVoice.toolStatusText) : voice.isThinking}
+            audioLevel={liveVoice.isActive ? liveVoice.combinedAudioLevel : voice.audioLevel}
+            interimTranscript={
+              liveVoice.isActive
+                ? liveVoice.liveAiText || liveVoice.liveUserText || liveVoice.toolStatusText || ''
+                : voice.interimTranscript
+            }
             micPermissionState={voice.micPermissionState}
-            errorMessage={voice.errorMessage}
+            errorMessage={liveVoice.isActive ? liveVoice.errorMessage : voice.errorMessage}
             isRecordingFallback={voice.isRecordingFallback}
-            onToggleAlwaysListening={voice.toggleAlwaysListening}
-            onStartListeningOnce={voice.startListeningOnce}
-            onStopListening={voice.stopListening}
-            onStopSpeaking={voice.stopSpeaking}
+            onToggleAlwaysListening={liveVoice.isActive ? toggleLiveVoiceCoordinated : voice.toggleAlwaysListening}
+            onStartListeningOnce={liveVoice.isActive ? liveVoice.toggleMicMute : voice.startListeningOnce}
+            onStopListening={liveVoice.isActive ? stopLiveVoiceCoordinated : voice.stopListening}
+            onStopSpeaking={liveVoice.isActive ? liveVoice.interruptOutput : voice.stopSpeaking}
             onRequestMicPermission={voice.requestMicPermission}
             onStartFallbackRecording={voice.startFallbackRecording}
             onStopFallbackRecording={voice.stopFallbackRecording}
@@ -2882,11 +4270,21 @@ export default function App() {
             isCameraAutoInit={isCameraAutoInit}
             onCameraAutoFailed={handleCameraAutoFailed}
             onRegisterFrameCapture={registerCameraFrameCapture}
+            spreadGestureOptions={CAMERA_SPREAD_GESTURE_OPTIONS}
+            onEvaluateZoomSample={evaluateCameraZoomGesture}
+            onResetSphereView={handleResetSphereView}
+            isInsideSphereView={isInsideSphereView}
+            isLiveVoiceActive={liveVoice.isActive}
+            onEndLiveVoice={stopLiveVoiceCoordinated}
+            isScreenShared={isScreenShared}
+            onToggleScreenShare={toggleScreenShare}
+            hologramMode={hologramMode}
+            onHologramModeChange={setHologramMode}
           />
         </main>
       ) : (
         <main className="flex-1 max-w-6xl w-full mx-auto px-4 pt-14 pb-6 sm:px-5">
-          <div className="flex items-center justify-between mb-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
             <button
               type="button"
               onClick={() => setActiveTab('core')}
@@ -2895,7 +4293,73 @@ export default function App() {
               <ArrowLeft className="w-3.5 h-3.5" />
               <span>Zurück</span>
             </button>
+
+            {activeTab !== 'music' && currentTrack && (
+              <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-900/90 border border-slate-800 text-xs max-w-full">
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('music')}
+                  className="text-slate-200 hover:text-cyan-300 truncate max-w-[200px] sm:max-w-[260px] text-left cursor-pointer"
+                  title={`${currentTrack.title} — ${currentTrack.artist}`}
+                >
+                  {currentTrack.title}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleTogglePlayPauseMusic}
+                  className="p-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-cyan-300 cursor-pointer shrink-0"
+                  title={isPlayingMusic ? 'Pause' : 'Abspielen'}
+                >
+                  {isPlayingMusic ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+                </button>
+                {musicQueue.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={handlePlayNextFromQueue}
+                    className="p-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer shrink-0"
+                    title="Nächster Titel aus Warteschlange"
+                  >
+                    <SkipForward className="w-3.5 h-3.5" />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={handleStopAndCloseMusic}
+                  className="p-1 rounded-lg text-slate-400 hover:text-rose-300 cursor-pointer shrink-0"
+                  title="Wiedergabe beenden"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
           </div>
+
+        {activeTab === 'briefing' && (
+          <BriefingResearchHub
+            emails={emails}
+            events={calendarEvents}
+            tasks={tasks}
+            userName={
+              user?.displayName?.split(' ')[0] ||
+              (personality.formality === 'du' ? 'Chef' : 'Sir')
+            }
+            isWorkspaceConnected={hasWorkspaceToken}
+            onConnectGoogle={handleLogin}
+            onSpeak={(text) => voice.speakText(text)}
+            onCreateTask={async (title) => handleAddTask(title)}
+            onBuildWebsite={(sitePrompt) => {
+              void generateOrUpdateWebsite(sitePrompt, false, true);
+            }}
+            activeTimers={activeTimers}
+            onStartTimer={(seconds, label) => startCountdownTimer(seconds, label)}
+            onCancelTimer={handleCancelTimer}
+            websiteVersions={websiteVersions}
+            onOpenWebsiteStudio={(site) => {
+              const targetSite = site || websiteVersions[websiteVersions.length - 1] || activeWebsite;
+              if (targetSite) setStudioWebsite(targetSite);
+            }}
+          />
+        )}
 
         {activeTab === 'emails' && (
           <AutonomousEmailHub
@@ -2905,6 +4369,20 @@ export default function App() {
             onRunTriage={() => handleRunEmailTriage()}
             onRequestSendEmail={(req) => setConfirmationReq(req)}
             onRequestCreateMeeting={(req) => setConfirmationReq(req)}
+            calendarEvents={calendarEvents}
+            isWorkspaceConnected={hasWorkspaceToken}
+            onConnectGoogle={handleLogin}
+            userMd={userMd}
+            onOpenUserMdSettings={() => {
+              setLearningInitialTab('skills');
+              setActiveTab('learning');
+            }}
+            onEmailReplyConfirmed={(emailId) => {
+              addActionLog('email_sent', `Kundenanfrage / E-Mail-Antwort bestätigt und gesendet (${emailId})`);
+              setActionLogs(loadActionLogs());
+            }}
+            onMarkAsRead={handleMarkEmailRead}
+            onArchiveEmail={handleArchiveEmail}
           />
         )}
 
@@ -2919,6 +4397,8 @@ export default function App() {
             isPlanningDay={isPlanningDay}
             onPlanDay={(customPrompt) => planUserDay(customPrompt || 'Plane meinen Tag')}
             onSaveDayPlanToCalendar={handleSaveDayPlanToCalendar}
+            isWorkspaceConnected={hasWorkspaceToken}
+            onConnectGoogle={handleLogin}
           />
         )}
 
@@ -2937,6 +4417,10 @@ export default function App() {
             isPlaying={isPlayingMusic}
             onPlayTrack={handlePlayMusicTrack}
             onTogglePlayPause={handleTogglePlayPauseMusic}
+            queue={musicQueue}
+            onAddToQueue={handleAddToQueue}
+            onPlayNext={handlePlayNextFromQueue}
+            onRemoveFromQueue={handleRemoveFromQueue}
             isLoggedIn={hasWorkspaceToken}
             onLoginRequest={handleLogin}
           />
@@ -2968,6 +4452,12 @@ export default function App() {
             }}
             onTriggerHabitAnalysis={handleTriggerHabitAnalysis}
             isAnalyzing={isAnalyzingHabits}
+            userMd={userMd}
+            onSaveUserMd={handleSaveUserMd}
+            initialTab={learningInitialTab}
+            voiceProfile={voice.voiceProfile}
+            onVoiceProfileChange={voice.updateVoiceProfile}
+            onTestVoice={(sample) => voice.speakText(sample || 'Hallo, hier ist dein aktuelles Stimmprofil.')}
           />
         )}
 
@@ -2977,12 +4467,50 @@ export default function App() {
             isLoading={isLoadingWorkspace}
             onAddTask={handleAddTask}
             onToggleTask={handleToggleTask}
+            onDeleteTask={handleDeleteTask}
+            onRefresh={() => loadWorkspaceData()}
+            isWorkspaceConnected={hasWorkspaceToken}
+            onConnectGoogle={handleLogin}
           />
         )}
 
         {activeTab === 'android' && (
           <AndroidUsbHub
             onNotifyJarvis={(msg) => voice.speakText(msg)}
+          />
+        )}
+
+        {activeTab === 'voice' && (
+          <VoiceConversationHub
+            status={liveVoice.status}
+            isMicMuted={liveVoice.isMicMuted}
+            isAiSpeaking={liveVoice.isAiSpeaking}
+            isCameraShared={liveVoice.isCameraShared}
+            isCameraHardwareEnabled={isCameraEnabled}
+            inputLevel={liveVoice.inputLevel}
+            outputLevel={liveVoice.outputLevel}
+            liveUserText={liveVoice.liveUserText}
+            liveAiText={liveVoice.liveAiText}
+            turns={liveVoice.turns}
+            errorMessage={liveVoice.errorMessage}
+            toolStatusText={liveVoice.toolStatusText}
+            startedAtMs={liveVoice.startedAtMs}
+            voiceName={voice.voiceProfile.voiceName}
+            onVoiceChange={(voiceName) => voice.updateVoiceProfile({ voiceName })}
+            onStartConversation={startLiveVoiceCoordinated}
+            onStopConversation={stopLiveVoiceCoordinated}
+            onToggleMicMute={liveVoice.toggleMicMute}
+            onInterruptOutput={liveVoice.interruptOutput}
+            onToggleCameraShare={() => {
+              if (!liveVoice.isCameraShared && !isCameraEnabled) {
+                setIsCameraAutoInit(false);
+                setIsCameraEnabled(true);
+              }
+              liveVoice.toggleCameraShared();
+            }}
+            onSendTextTurn={liveVoice.sendTextTurn}
+            onClearTranscript={liveVoice.clearTranscript}
+            onOpenSphere={() => setActiveTab('core')}
           />
         )}
 
@@ -3051,6 +4579,44 @@ export default function App() {
         }}
         onClose={() => setStudioWebsite(null)}
         onIterateWebsite={(instruction) => generateOrUpdateWebsite(instruction, true, true)}
+      />
+
+      {/* Bottom Persistent Technical Blueprint Corner Dock */}
+      {!isBlueprintStudioOpen && (
+        <BlueprintCornerDock
+          blueprint={activeBlueprint}
+          historyVersions={blueprintHistory}
+          isBuilding={isBuildingBlueprint}
+          buildPercent={blueprintBuildPercent}
+          buildError={blueprintBuildError}
+          isMinimized={isBlueprintDockMinimized}
+          hasWebsiteDockBelow={Boolean(activeWebsite || isBuildingWebsite || websiteBuildError)}
+          onToggleMinimize={setIsBlueprintDockMinimized}
+          onExpandStudio={(bp) => {
+            setActiveBlueprint(bp);
+            setIsBlueprintStudioOpen(true);
+          }}
+          onSelectVersion={(bp) => setActiveBlueprint(bp)}
+          onDismissError={() => setBlueprintBuildError(null)}
+        />
+      )}
+
+      {/* Detailed Blueprint Image & Step-by-Step Construction Guide Studio Modal */}
+      <BlueprintStudioModal
+        isOpen={isBlueprintStudioOpen}
+        blueprint={activeBlueprint}
+        historyVersions={blueprintHistory}
+        isGenerating={isBuildingBlueprint}
+        buildPercent={blueprintBuildPercent}
+        buildError={blueprintBuildError}
+        onSelectVersion={(bp) => setActiveBlueprint(bp)}
+        onClose={() => setIsBlueprintStudioOpen(false)}
+        onCreateBlueprint={(prompt) =>
+          generateOrUpdateBlueprint(prompt, false, activeChatIdRef.current)
+        }
+        onRefineBlueprint={(instruction) =>
+          generateOrUpdateBlueprint(instruction, true, activeChatIdRef.current)
+        }
       />
     </div>
   );

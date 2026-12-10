@@ -13,6 +13,14 @@ import {
   SlidersHorizontal,
   Camera,
   CameraOff,
+  Mic,
+  MicOff,
+  VolumeX,
+  PhoneCall,
+  PhoneOff,
+  Compass,
+  Monitor,
+  MonitorOff,
 } from 'lucide-react';
 import type { ChatSession } from '../services/chatHistory';
 
@@ -26,10 +34,19 @@ interface Props {
   isLoggingIn?: boolean;
   isCameraEnabled?: boolean;
   onToggleCamera?: (next?: boolean) => void;
+  isScreenShared?: boolean;
+  onToggleScreenShare?: () => void;
+  isAlwaysListening?: boolean;
+  isSpeaking?: boolean;
+  onToggleAlwaysListening?: () => void;
+  onStopSpeaking?: () => void;
   onSelectChat: (chatId: string) => void;
   onNewChat: () => void;
   onDeleteChat: (chatId: string) => void;
   onOpenLearning?: () => void;
+  onOpenBlueprints?: () => void;
+  isLiveVoiceActive?: boolean;
+  onToggleLiveVoice?: () => void;
   onLogin: () => void;
   onLogout: () => void;
 }
@@ -88,10 +105,19 @@ export const ChatHistoryDrawer: React.FC<Props> = ({
   isLoggingIn = false,
   isCameraEnabled = false,
   onToggleCamera,
+  isScreenShared = false,
+  onToggleScreenShare,
+  isAlwaysListening = false,
+  isSpeaking = false,
+  onToggleAlwaysListening,
+  onStopSpeaking,
   onSelectChat,
   onNewChat,
   onDeleteChat,
   onOpenLearning,
+  onOpenBlueprints,
+  isLiveVoiceActive = false,
+  onToggleLiveVoice,
   onLogin,
   onLogout,
 }) => {
@@ -213,11 +239,117 @@ export const ChatHistoryDrawer: React.FC<Props> = ({
                 ) : (
                   <CameraOff className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                 )}
-                <span>Kamera (Zoom & Verständnishilfe)</span>
+                <span>Kamera (Live-Sicht & Gesten)</span>
               </span>
               <span className="font-mono text-[11px] tabular-nums">
                 {isCameraEnabled ? 'EIN' : 'AUS'}
               </span>
+            </button>
+          )}
+
+          {onToggleScreenShare && (
+            <button
+              type="button"
+              onClick={() => {
+                onToggleScreenShare();
+                onClose();
+              }}
+              className={`w-full py-2 px-3.5 rounded-xl border font-medium text-xs flex items-center justify-between gap-2 transition cursor-pointer whitespace-nowrap ${
+                isScreenShared
+                  ? 'bg-sky-600/20 border-sky-400/50 text-sky-200 hover:bg-sky-600/30'
+                  : 'bg-slate-900/80 hover:bg-slate-800/90 border-white/10 text-slate-200 hover:text-sky-300'
+              }`}
+            >
+              <span className="flex items-center gap-2">
+                {isScreenShared ? (
+                  <Monitor className="w-3.5 h-3.5 text-sky-300 shrink-0" />
+                ) : (
+                  <MonitorOff className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                )}
+                <span>Bildschirm teilen</span>
+              </span>
+              <span className="font-mono text-[11px] tabular-nums">
+                {isScreenShared ? 'EIN' : 'AUS'}
+              </span>
+            </button>
+          )}
+
+          {onToggleAlwaysListening && (
+            <div className="flex gap-1.5">
+              <button
+                type="button"
+                onClick={onToggleAlwaysListening}
+                className={`flex-1 py-2 px-3 rounded-xl border font-medium text-xs flex items-center justify-between gap-2 transition cursor-pointer whitespace-nowrap ${
+                  isAlwaysListening
+                    ? 'bg-cyan-500/20 border-cyan-400/50 text-cyan-200 hover:bg-cyan-500/30'
+                    : 'bg-slate-900/80 hover:bg-slate-800/90 border-white/10 text-slate-200 hover:text-cyan-300'
+                }`}
+              >
+                <span className="flex items-center gap-2">
+                  {isAlwaysListening ? (
+                    <Mic className="w-3.5 h-3.5 text-cyan-300 shrink-0" />
+                  ) : (
+                    <MicOff className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                  )}
+                  <span>Dauerhören</span>
+                </span>
+                <span className="font-mono text-[11px] tabular-nums">
+                  {isAlwaysListening ? 'EIN' : 'AUS'}
+                </span>
+              </button>
+
+              {isSpeaking && onStopSpeaking && (
+                <button
+                  type="button"
+                  onClick={onStopSpeaking}
+                  className="px-2.5 py-2 rounded-xl bg-rose-950/70 hover:bg-rose-900/80 border border-rose-500/40 text-rose-200 text-xs flex items-center gap-1 transition cursor-pointer whitespace-nowrap shrink-0"
+                  title="Sprachausgabe stoppen"
+                >
+                  <VolumeX className="w-3.5 h-3.5" />
+                  <span>Stumm</span>
+                </button>
+              )}
+            </div>
+          )}
+
+          {onToggleLiveVoice && (
+            <button
+              type="button"
+              onClick={() => {
+                onToggleLiveVoice();
+                onClose();
+              }}
+              className={`w-full py-2 px-3 rounded-xl border font-medium text-xs flex items-center justify-between gap-2 transition cursor-pointer whitespace-nowrap ${
+                isLiveVoiceActive
+                  ? 'bg-emerald-600/20 border-emerald-400/50 text-emerald-200 hover:bg-emerald-600/30'
+                  : 'bg-slate-900/80 hover:bg-slate-800/90 border-white/10 text-slate-200 hover:text-emerald-300'
+              }`}
+            >
+              <span className="flex items-center gap-2">
+                {isLiveVoiceActive ? (
+                  <PhoneOff className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
+                ) : (
+                  <PhoneCall className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                )}
+                <span>Live-Sprachgespräch</span>
+              </span>
+              <span className="font-mono text-[11px] tabular-nums">
+                {isLiveVoiceActive ? 'AKTIV' : 'START'}
+              </span>
+            </button>
+          )}
+
+          {onOpenBlueprints && (
+            <button
+              type="button"
+              onClick={() => {
+                onOpenBlueprints();
+                onClose();
+              }}
+              className="w-full py-2 px-3 rounded-xl bg-slate-900/80 hover:bg-slate-800/90 border border-white/10 hover:border-sky-500/40 text-slate-200 hover:text-sky-300 font-medium text-xs flex items-center justify-center gap-2 transition cursor-pointer whitespace-nowrap"
+            >
+              <Compass className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+              <span>Baupläne & Konstruktion</span>
             </button>
           )}
 
@@ -228,10 +360,10 @@ export const ChatHistoryDrawer: React.FC<Props> = ({
                 onOpenLearning();
                 onClose();
               }}
-              className="w-full py-2 px-3.5 rounded-xl bg-slate-900/80 hover:bg-slate-800/90 border border-white/10 hover:border-blue-500/40 text-slate-200 hover:text-blue-300 font-medium text-xs flex items-center justify-center gap-2 transition cursor-pointer whitespace-nowrap"
+              className="w-full py-2 px-3 rounded-xl bg-slate-900/80 hover:bg-slate-800/90 border border-white/10 hover:border-blue-500/40 text-slate-200 hover:text-blue-300 font-medium text-xs flex items-center justify-center gap-2 transition cursor-pointer whitespace-nowrap"
             >
               <SlidersHorizontal className="w-3.5 h-3.5 text-blue-400 shrink-0" />
-              <span>Persönlichkeit & Gedächtnis</span>
+              <span>Persönlichkeit, Skills & USER.md</span>
             </button>
           )}
 
