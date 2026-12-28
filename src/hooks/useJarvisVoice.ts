@@ -181,15 +181,57 @@ function encodePcmChunksToWavBase64(chunks: Int16Array[]): string {
   return uint8ToBase64(new Uint8Array(buf));
 }
 
+const POST_SPEECH_COOLDOWN_MS = 950;
+const SELF_ECHO_MEMORY_WINDOW_MS = 10000;
+
+function normalizeEchoTokens(text: string): string[] {
+  return text
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .split(' ')
+    .filter((w) => w.length >= 2);
+}
+
+function isLikelySelfEchoText(
+  candidate: string,
+  lastSpokenText: string,
+  lastSpokenEndedAt: number,
+  nowMs: number
+): boolean {
+  if (!lastSpokenText) return false;
+  if (lastSpokenEndedAt > 0 && nowMs - lastSpokenEndedAt > SELF_ECHO_MEMORY_WINDOW_MS) {
+    return false;
+  }
+  const candWords = normalizeEchoTokens(candidate);
+  const spokenWords = normalizeEchoTokens(lastSpokenText);
+  if (candWords.length === 0 || spokenWords.length === 0) return false;
+  const candJoined = candWords.join(' ');
+  const spokenJoined = spokenWords.join(' ');
+  if (candJoined.length >= 4 && spokenJoined.includes(candJoined)) return true;
+  if (candWords.length <= 2) {
+    return candWords.every((w) => spokenWords.includes(w));
+  }
+  const spokenSet = new Set(spokenWords);
+  let hits = 0;
+  for (const w of candWords) {
+    if (spokenSet.has(w)) hits++;
+  }
+  return hits / candWords.length >= 0.58;
+}
+
 interface UseJarvisVoiceOptions {
   onCommandDetected: (text: string) => Promise<void> | void;
   getSpeechContextHints?: () => string[];
+  isExternalActive?: () => boolean;
   lang?: string;
 }
 
 export function useJarvisVoice({
   onCommandDetected,
   getSpeechContextHints,
+  isExternalActive,
   lang = 'de-DE',
 }: UseJarvisVoiceOptions) {
   const [isSupported, setIsSupported] = useState(true);
@@ -238,6 +280,9 @@ export function useJarvisVoice({
   const transcribeAbortControllerRef = useRef<AbortController | null>(null);
   const speakTokenRef = useRef<number>(0);
   const ttsCooldownUntilRef = useRef<number>(0);
+  const postSpeechCooldownUntilRef = useRef<number>(0);
+  const lastSpokenTextRef = useRef<string>('');
+  const lastSpokenEndedAtRef = useRef<number>(0);
   const isMountedRef = useRef<boolean>(true);
 
   const latestInterimRef = useRef<string>('');
@@ -251,6 +296,7 @@ export function useJarvisVoice({
   const voiceProfileRef = useRef<JarvisVoiceProfile>(voiceProfile);
   const onCommandDetectedRef = useRef(onCommandDetected);
   const getSpeechContextHintsRef = useRef(getSpeechContextHints);
+  const isExternalActiveRef = useRef(isExternalActive);
 
   // Adaptive Voice Activity Detection (VAD) & failover tracking refs
   const vadSpeechDetectedRef = useRef(false);
@@ -275,6 +321,7 @@ export function useJarvisVoice({
   voiceProfileRef.current = voiceProfile;
   onCommandDetectedRef.current = onCommandDetected;
   getSpeechContextHintsRef.current = getSpeechContextHints;
+  isExternalActiveRef.current = isExternalActive;
 
   // Check microphone support & permission state
   useEffect(() => {
@@ -602,7 +649,15 @@ export function useJarvisVoice({
           const silentGain = ctx.createGain();
           silentGain.gain.value = 0;
           processor.onaudioprocess = (ev) => {
-            if (!isRecordingFallbackRef.current || isSpeakingRef.current || isThinkingRef.current) {
+            const echoGated =
+              isSpeakingRef.current ||
+              isThinkingRef.current ||
+              Date.now() < postSpeechCooldownUntilRef.current ||
+              Boolean(isExternalActiveRef.current?.());
+            if (!isRecordingFallbackRef.current || echoGated) {
+              if (echoGated && pcmPreRollRef.current.length > 0) {
+                pcmPreRollRef.current = [];
+              }
               return;
             }
             const channelData = ev.inputBuffer.getChannelData(0);
@@ -632,6 +687,21 @@ export function useJarvisVoice({
 
         const updateMeter = () => {
           if (!analyserRef.current) return;
+          const echoGated =
+            isSpeakingRef.current ||
+            Date.now() < postSpeechCooldownUntilRef.current ||
+            Boolean(isExternalActiveRef.current?.());
+          if (echoGated) {
+            setAudioLevel(0);
+            vadSpeechFramesRef.current = 0;
+            webSpeechSilentLoudSinceRef.current = 0;
+            if (pcmPreRollRef.current.length > 0) {
+              pcmPreRollRef.current = [];
+            }
+            animationFrameRef.current = requestAnimationFrame(updateMeter);
+            return;
+          }
+
           analyserRef.current.getByteTimeDomainData(dataArray);
 
           // Compute RMS amplitude from time-domain waveform
@@ -889,12 +959,25 @@ export function useJarvisVoice({
               closeLiveUtteranceSession(liveSession);
             }
             setInterimTranscript('');
-            if (isAlwaysListeningRef.current && !manualStopRef.current && !isSpeakingRef.current && !isThinkingRef.current) {
+            if (
+              isAlwaysListeningRef.current &&
+              !manualStopRef.current &&
+              !isSpeakingRef.current &&
+              !isThinkingRef.current &&
+              !isExternalActiveRef.current?.()
+            ) {
+              const waitMs = Math.max(20, postSpeechCooldownUntilRef.current - Date.now() + 20);
               restartTimeoutRef.current = setTimeout(() => {
-                if (isAlwaysListeningRef.current && !isSpeakingRef.current && !isThinkingRef.current) {
+                if (
+                  isAlwaysListeningRef.current &&
+                  !isSpeakingRef.current &&
+                  !isThinkingRef.current &&
+                  !isExternalActiveRef.current?.() &&
+                  Date.now() >= postSpeechCooldownUntilRef.current
+                ) {
                   startFallbackRecordingRef.current();
                 }
-              }, 20);
+              }, waitMs);
             } else if (!isAlwaysListeningRef.current) {
               stopAudioMeter();
             }
@@ -1030,6 +1113,20 @@ export function useJarvisVoice({
 
             if (!isMountedRef.current) return;
             if (transcribed) {
+              const nowCheck = Date.now();
+              if (
+                isSpeakingRef.current ||
+                isExternalActiveRef.current?.() ||
+                isLikelySelfEchoText(
+                  transcribed,
+                  lastSpokenTextRef.current,
+                  lastSpokenEndedAtRef.current,
+                  nowCheck
+                )
+              ) {
+                setInterimTranscript('');
+                return;
+              }
               setErrorMessage(null);
               playJarvisAckChime();
               setInterimTranscript('');
@@ -1053,19 +1150,22 @@ export function useJarvisVoice({
               setInterimTranscript('');
               if (!isAlwaysListeningRef.current) {
                 stopAudioMeter();
-              } else if (!manualStopRef.current && !isSpeakingRef.current) {
+              } else if (!manualStopRef.current && !isSpeakingRef.current && !isExternalActiveRef.current?.()) {
                 if (restartTimeoutRef.current) clearTimeout(restartTimeoutRef.current);
+                const waitMs = Math.max(40, postSpeechCooldownUntilRef.current - Date.now() + 20);
                 restartTimeoutRef.current = setTimeout(() => {
                   if (
                     isMountedRef.current &&
                     isAlwaysListeningRef.current &&
                     !manualStopRef.current &&
                     !isSpeakingRef.current &&
-                    !isThinkingRef.current
+                    !isThinkingRef.current &&
+                    !isExternalActiveRef.current?.() &&
+                    Date.now() >= postSpeechCooldownUntilRef.current
                   ) {
                     startFallbackRecordingRef.current();
                   }
-                }, 40);
+                }, waitMs);
               }
             }
           }
@@ -1161,6 +1261,14 @@ export function useJarvisVoice({
         }
         latestInterimRef.current = '';
         setInterimTranscript('');
+        if (
+          isSpeakingRef.current ||
+          Date.now() < postSpeechCooldownUntilRef.current ||
+          isExternalActiveRef.current?.() ||
+          isLikelySelfEchoText(text, lastSpokenTextRef.current, lastSpokenEndedAtRef.current, Date.now())
+        ) {
+          return;
+        }
         playJarvisAckChime();
         onCommandDetectedRef.current(text);
         if (!isAlwaysListeningRef.current) {
@@ -1181,7 +1289,13 @@ export function useJarvisVoice({
       };
 
       recognition.onresult = (event: any) => {
-        if (isSpeakingRef.current) return;
+        if (
+          isSpeakingRef.current ||
+          Date.now() < postSpeechCooldownUntilRef.current ||
+          isExternalActiveRef.current?.()
+        ) {
+          return;
+        }
 
         let currentInterim = '';
         let finalTranscript = '';
@@ -1195,6 +1309,17 @@ export function useJarvisVoice({
         }
 
         const displayInterim = (finalTranscript || currentInterim).trim();
+        if (
+          displayInterim &&
+          isLikelySelfEchoText(
+            displayInterim,
+            lastSpokenTextRef.current,
+            lastSpokenEndedAtRef.current,
+            Date.now()
+          )
+        ) {
+          return;
+        }
         setInterimTranscript(displayInterim);
         latestInterimRef.current = currentInterim;
 
@@ -1206,7 +1331,12 @@ export function useJarvisVoice({
         if (currentInterim.trim().length > 2) {
           if (silenceTimeoutRef.current) clearTimeout(silenceTimeoutRef.current);
           silenceTimeoutRef.current = setTimeout(() => {
-            if (latestInterimRef.current.trim().length > 2 && !isSpeakingRef.current) {
+            if (
+              latestInterimRef.current.trim().length > 2 &&
+              !isSpeakingRef.current &&
+              Date.now() >= postSpeechCooldownUntilRef.current &&
+              !isExternalActiveRef.current?.()
+            ) {
               const captured = latestInterimRef.current.trim();
               triggerDetectedCommand(captured);
             }
@@ -1246,7 +1376,12 @@ export function useJarvisVoice({
           setIsListening(false);
 
           // Automatically retry with MediaRecorder using active stream (or test getUserMedia for real permission check)
-          if (!manualStopRef.current && !isRecordingFallbackRef.current) {
+          if (
+            !manualStopRef.current &&
+            !isRecordingFallbackRef.current &&
+            !isSpeakingRef.current &&
+            !isExternalActiveRef.current?.()
+          ) {
             startFallbackRecordingRef.current();
           }
         }
@@ -1262,13 +1397,18 @@ export function useJarvisVoice({
           !manualStopRef.current &&
           !isSpeakingRef.current &&
           !isThinkingRef.current &&
+          !isExternalActiveRef.current?.() &&
           micPermissionStateRef.current !== 'denied' &&
           activeEngineRef.current === 'webspeech'
         ) {
+          const waitMs = Math.max(250, postSpeechCooldownUntilRef.current - Date.now() + 20);
           restartTimeoutRef.current = setTimeout(() => {
             if (
               isAlwaysListeningRef.current &&
               !isSpeakingRef.current &&
+              !isThinkingRef.current &&
+              !isExternalActiveRef.current?.() &&
+              Date.now() >= postSpeechCooldownUntilRef.current &&
               activeEngineRef.current === 'webspeech'
             ) {
               try {
@@ -1277,7 +1417,7 @@ export function useJarvisVoice({
                 // Ignore
               }
             }
-          }, 250);
+          }, waitMs);
         }
       };
 
@@ -1385,6 +1525,10 @@ export function useJarvisVoice({
       window.speechSynthesis.cancel();
     }
     isSpeakingRef.current = false;
+    postSpeechCooldownUntilRef.current = Math.max(postSpeechCooldownUntilRef.current, Date.now() + 350);
+    lastSpokenEndedAtRef.current = Date.now();
+    pcmPreRollRef.current = [];
+    latestInterimRef.current = '';
     setIsSpeaking(false);
   }, [cleanupTtsPlayback]);
 
@@ -1469,7 +1613,10 @@ export function useJarvisVoice({
     }
 
     if (isRecordingFallbackRef.current || mediaRecorderRef.current?.state === 'recording') {
-      stopFallbackRecording();
+      discardRecordingRef.current = true;
+      recordedChunksRef.current = [];
+      pcmPreRollRef.current = [];
+      stopFallbackRecording(false);
     } else {
       setIsListening(false);
       setInterimTranscript('');
@@ -1487,6 +1634,8 @@ export function useJarvisVoice({
       isRecordingFallbackRef.current ||
       isSpeakingRef.current ||
       isThinkingRef.current ||
+      isExternalActiveRef.current?.() ||
+      Date.now() < postSpeechCooldownUntilRef.current ||
       micPermissionStateRef.current === 'denied'
     ) {
       return;
@@ -1531,7 +1680,9 @@ export function useJarvisVoice({
         !isListeningRef.current &&
         !isRecordingFallbackRef.current &&
         !isSpeakingRef.current &&
-        !isThinkingRef.current
+        !isThinkingRef.current &&
+        !isExternalActiveRef.current?.() &&
+        Date.now() >= postSpeechCooldownUntilRef.current
       ) {
         if (micPermissionStateRef.current === 'denied') {
           if (didRetryAfterGestureRef.current) return;
@@ -1586,10 +1737,10 @@ export function useJarvisVoice({
     (text: string, preSynthesizedAudio?: { audioBase64?: string | null; format?: string }) => {
       if (!text) return;
       const trimmedRaw = text.trim();
-      if (!trimmedRaw || /^\[SILENCE\]$/i.test(trimmedRaw)) return;
+      if (!trimmedRaw || /^(?:\[SILENCE\]|IGNORE)$/i.test(trimmedRaw)) return;
 
       const cleanText = sanitizeForSpeech(trimmedRaw);
-      if (!cleanText || /^\[SILENCE\]$/i.test(cleanText)) return;
+      if (!cleanText || /^(?:\[SILENCE\]|IGNORE)$/i.test(cleanText)) return;
 
       const currentToken = ++speakTokenRef.current;
 
@@ -1603,9 +1754,27 @@ export function useJarvisVoice({
       }
 
       // Pause active mic recognition/recording while Jarvis speaks to avoid feedback loops
+      if (restartTimeoutRef.current) {
+        clearTimeout(restartTimeoutRef.current);
+        restartTimeoutRef.current = null;
+      }
+      if (silenceTimeoutRef.current) {
+        clearTimeout(silenceTimeoutRef.current);
+        silenceTimeoutRef.current = null;
+      }
+      lastSpokenTextRef.current = cleanText;
+      lastSpokenEndedAtRef.current = 0;
+      pcmPreRollRef.current = [];
+      recordedChunksRef.current = [];
+      latestInterimRef.current = '';
+      vadSpeechDetectedRef.current = false;
+      vadSpeechFramesRef.current = 0;
+      setInterimTranscript('');
+      setAudioLevel(0);
+
       if (recognitionRef.current) {
         try {
-          recognitionRef.current.stop();
+          recognitionRef.current.abort();
         } catch {
           // Ignore
         }
@@ -1635,12 +1804,36 @@ export function useJarvisVoice({
         }
         cleanupTtsPlayback();
         if (!isSpeakingRef.current) return;
+        const finishedAt = Date.now();
+        lastSpokenEndedAtRef.current = finishedAt;
+        postSpeechCooldownUntilRef.current = finishedAt + POST_SPEECH_COOLDOWN_MS;
+        pcmPreRollRef.current = [];
+        recordedChunksRef.current = [];
+        latestInterimRef.current = '';
+        vadSpeechDetectedRef.current = false;
+        vadSpeechFramesRef.current = 0;
         isSpeakingRef.current = false;
         setIsSpeaking(false);
+        setAudioLevel(0);
 
-        if (isAlwaysListeningRef.current && !manualStopRef.current && !isThinkingRef.current) {
-          setTimeout(() => {
-            if (!isAlwaysListeningRef.current || isSpeakingRef.current || isThinkingRef.current) return;
+        if (
+          isAlwaysListeningRef.current &&
+          !manualStopRef.current &&
+          !isThinkingRef.current &&
+          !isExternalActiveRef.current?.()
+        ) {
+          if (restartTimeoutRef.current) clearTimeout(restartTimeoutRef.current);
+          restartTimeoutRef.current = setTimeout(() => {
+            if (
+              !isAlwaysListeningRef.current ||
+              manualStopRef.current ||
+              isSpeakingRef.current ||
+              isThinkingRef.current ||
+              isExternalActiveRef.current?.() ||
+              Date.now() < postSpeechCooldownUntilRef.current
+            ) {
+              return;
+            }
             if (activeEngineRef.current === 'webspeech' && recognitionRef.current) {
               try {
                 recognitionRef.current.start();
@@ -1651,7 +1844,7 @@ export function useJarvisVoice({
             } else {
               startFallbackRecordingRef.current();
             }
-          }, 40);
+          }, POST_SPEECH_COOLDOWN_MS + 30);
         }
       };
 

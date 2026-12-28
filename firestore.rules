@@ -239,7 +239,7 @@ service cloud.firestore {
           && isValidId(userId)
           && isValidId(chatId)
           && request.auth.uid == userId
-          && existing().ownerId == request.auth.uid;
+          && (resource == null || existing().ownerId == request.auth.uid);
 
         match /messages/{messageId} {
           allow get: if isSignedIn()
@@ -283,8 +283,11 @@ service cloud.firestore {
             && isValidId(chatId)
             && isValidId(messageId)
             && request.auth.uid == userId
-            && existing().ownerId == request.auth.uid
-            && get(/databases/$(database)/documents/users/$(userId)/chats/$(chatId)).data.ownerId == request.auth.uid;
+            && (resource == null || existing().ownerId == request.auth.uid)
+            && (
+              !exists(/databases/$(database)/documents/users/$(userId)/chats/$(chatId))
+              || get(/databases/$(database)/documents/users/$(userId)/chats/$(chatId)).data.ownerId == request.auth.uid
+            );
         }
       }
     }

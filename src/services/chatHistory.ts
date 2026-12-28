@@ -278,6 +278,16 @@ export function deleteLocalChat(chatId: string): LocalStoredChat[] {
   return next;
 }
 
+export function deleteAllLocalChats(): void {
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.removeItem(LOCAL_CHATS_STORAGE_KEY);
+    } catch {
+      // Ignore
+    }
+  }
+}
+
 // --- FIRESTORE ACCOUNT-SYNCED CHAT HISTORY ---
 
 const ensuredProfileUids = new Set<string>();
@@ -592,6 +602,7 @@ export async function saveAccountChat(
 }
 
 export async function deleteAccountChat(uid: string, chatId: string): Promise<void> {
+  if (!uid || !chatId) return;
   const safeUid = sanitizeDocId(uid, 'user');
   const safeChatId = sanitizeDocId(chatId, 'chat');
   const chatPath = `users/${safeUid}/chats/${safeChatId}`;
@@ -604,27 +615,31 @@ export async function deleteAccountChat(uid: string, chatId: string): Promise<vo
   }
 
   try {
-    const msgsSnap = await getDocs(
-      query(
-        collection(db, 'users', safeUid, 'chats', safeChatId, 'messages'),
-        where('ownerId', '==', safeUid)
-      )
-    );
+    const chatRef = doc(db, 'users', safeUid, 'chats', safeChatId);
+    const [chatSnap, msgsSnap] = await Promise.all([
+      getDoc(chatRef),
+      getDocs(
+        query(
+          collection(db, 'users', safeUid, 'chats', safeChatId, 'messages'),
+          where('ownerId', '==', safeUid)
+        )
+      ),
+    ]);
 
     const refs = msgsSnap.docs.map((d) => d.ref);
     for (let i = 0; i < refs.length; i += 400) {
       const chunk = refs.slice(i, i + 400);
       const batch = writeBatch(db);
       chunk.forEach((ref) => batch.delete(ref));
-      if (i + 400 >= refs.length) {
-        batch.delete(doc(db, 'users', safeUid, 'chats', safeChatId));
+      if (i + 400 >= refs.length && chatSnap.exists()) {
+        batch.delete(chatRef);
       }
       await batch.commit();
     }
 
-    if (refs.length === 0) {
+    if (refs.length === 0 && chatSnap.exists()) {
       const batch = writeBatch(db);
-      batch.delete(doc(db, 'users', safeUid, 'chats', safeChatId));
+      batch.delete(chatRef);
       await batch.commit();
     }
   } catch (error) {

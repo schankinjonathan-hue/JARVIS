@@ -58,7 +58,7 @@ interface Props {
   isWorkspaceConnected: boolean;
   onConnectGoogle: () => void;
   onSpeak: (text: string) => void;
-  onCreateTask: (title: string) => Promise<void>;
+  onCreateTask: (title: string) => Promise<void | boolean>;
   onBuildWebsite: (prompt: string) => void;
   activeTimers: ActiveTimerItem[];
   onStartTimer: (seconds: number, label: string) => void;
@@ -234,7 +234,8 @@ export const BriefingResearchHub: React.FC<Props> = ({
       onConnectGoogle();
       return;
     }
-    await onCreateTask(title);
+    const result = await onCreateTask(title);
+    if (result === false) return;
     setSavedTaskNotice(`Aufgabe „${title}“ in Google Tasks gespeichert.`);
     window.setTimeout(() => setSavedTaskNotice(null), 3500);
   };
@@ -347,15 +348,30 @@ export const BriefingResearchHub: React.FC<Props> = ({
             </div>
 
             {briefingError && (
-              <div className="p-3 rounded-xl bg-rose-950/50 border border-rose-500/40 text-xs text-rose-200">
-                {briefingError}
+              <div className="p-3 rounded-xl bg-rose-950/50 border border-rose-500/40 text-xs text-rose-200 flex items-center justify-between gap-3">
+                <span>{briefingError}</span>
+                <button
+                  type="button"
+                  onClick={() => void runBriefing()}
+                  disabled={isLoadingBriefing}
+                  className="px-2.5 py-1 rounded-lg bg-rose-900/60 hover:bg-rose-800/80 border border-rose-400/40 text-rose-100 font-medium whitespace-nowrap shrink-0 cursor-pointer transition"
+                >
+                  Erneut versuchen
+                </button>
               </div>
             )}
 
             {isLoadingBriefing && !briefing ? (
-              <div className="py-8 flex items-center justify-center gap-2 text-xs text-slate-400">
-                <Loader2 className="w-4 h-4 animate-spin text-cyan-400" />
-                <span>Erstelle Live-Briefing aus Wetter und Workspace...</span>
+              <div className="space-y-3.5" aria-label="Lade Live-Briefing">
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                  <div className="h-24 rounded-xl bg-slate-900/60 border border-slate-800 animate-pulse" />
+                  <div className="h-24 rounded-xl bg-slate-900/60 border border-slate-800 animate-pulse" />
+                  <div className="md:col-span-2 h-28 rounded-xl bg-slate-900/60 border border-slate-800 animate-pulse" />
+                </div>
+                <div className="flex items-center justify-center gap-2 text-xs text-slate-400">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-cyan-400" />
+                  <span>Erstelle Live-Briefing aus Wetter und Workspace...</span>
+                </div>
               </div>
             ) : briefing ? (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">

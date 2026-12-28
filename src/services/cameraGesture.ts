@@ -736,5 +736,334 @@ export function createHandSwipeTracker(options: HandSwipeOptions = {}) {
   return { update, reset };
 }
 
+export interface WeaponHandState {
+  hasHand: boolean;
+  /** Mirrored screen-space cursor X in [0..1] (0 = left, 1 = right) */
+  cursorX: number;
+  /** Screen-space cursor Y in [0..1] (0 = top, 1 = bottom) */
+  cursorY: number;
+  /** Wrist-to-middle-knuckle roll angle in radians */
+  handTiltZ: number;
+  /** 0 = closed fist/pinch, 1 = wide open hand */
+  handOpenness: number;
+  /** True on the frame the user opens their hand or spreads two hands apart */
+  openTriggered: boolean;
+  /** True while user is pinching thumb+index or closing hand to grab a weapon */
+  isGrabbing: boolean;
+  grabJustStarted: boolean;
+  grabJustEnded: boolean;
+  /** Triggered on fast open-hand horizontal swipe across camera */
+  swipeDismissed: HandSwipeSample;
+}
+
+const EMPTY_WEAPON_HAND_STATE: WeaponHandState = {
+  hasHand: false,
+  cursorX: 0.5,
+  cursorY: 0.5,
+  handTiltZ: 0,
+  handOpenness: 0,
+  openTriggered: false,
+  isGrabbing: false,
+  grabJustStarted: false,
+  grabJustEnded: false,
+  swipeDismissed: EMPTY_SWIPE_SAMPLE,
+};
+
+export function createWeaponHandInteractionTracker() {
+  const swipeTracker = createHandSwipeTracker({
+    direction: 'any',
+    minTravelX: 0.145,
+    minSpeedX: 0.28,
+    windowMs: 650,
+    cooldownMs: 900,
+  });
+
+  let smoothX = 0.5;
+  let smoothY = 0.5;
+  let smoothTilt = 0;
+  let smoothOpenness = 0.5;
+  let wasGrabbing = false;
+  let releaseConfirmFrames = 0;
+  let wasClosedBeforeOpen = false;
+  let lastOpenTriggerAt = -Infinity;
+  let missedFrames = 0;
+
+  const reset = () => {
+    swipeTracker.reset();
+    smoothX = 0.5;
+    smoothY = 0.5;
+    smoothTilt = 0;
+    smoothOpenness = 0.5;
+    wasGrabbing = false;
+    releaseConfirmFrames = 0;
+    wasClosedBeforeOpen = false;
+    missedFrames = 0;
+  };
+
+  const update = (
+    landmarks: NormalizedLandmark[][] | undefined,
+    twoHandSample: TwoHandZoomSample,
+    nowMs: number = typeof performance !== 'undefined' ? performance.now() : Date.now()
+  ): WeaponHandState => {
+    // If two hands are spreading apart, treat as "open" gesture and lock out swipe
+    if (twoHandSample.isSpreadStable && twoHandSample.zoomDelta > 0.01) {
+      swipeTracker.reset();
+      const triggerAllowed = nowMs - lastOpenTriggerAt > 650;
+      if (triggerAllowed) lastOpenTriggerAt = nowMs;
+      return {
+        ...EMPTY_WEAPON_HAND_STATE,
+        hasHand: Boolean(landmarks && landmarks.length > 0),
+        cursorX: smoothX,
+        cursorY: smoothY,
+        handOpenness: 1,
+        openTriggered: triggerAllowed,
+      };
+    }
+
+    if (!landmarks || landmarks.length === 0 || landmarks[0].length < 21) {
+      missedFrames += 1;
+      swipeTracker.update(undefined, nowMs);
+      if (missedFrames >= 6) {
+        const ended = wasGrabbing;
+        wasGrabbing = false;
+        releaseConfirmFrames = 0;
+        wasClosedBeforeOpen = false;
+        return {
+          ...EMPTY_WEAPON_HAND_STATE,
+          grabJustEnded: ended,
+        };
+      }
+      return {
+        ...EMPTY_WEAPON_HAND_STATE,
+        hasHand: wasGrabbing,
+        cursorX: smoothX,
+        cursorY: smoothY,
+        handTiltZ: smoothTilt,
+        handOpenness: smoothOpenness,
+        isGrabbing: wasGrabbing,
+      };
+    }
+
+    missedFrames = 0;
+    const hand = landmarks[0];
+    const wrist = hand[0];
+    const thumbTip = hand[4];
+    const indexMcp = hand[5];
+    const indexTip = hand[8];
+    const middleMcp = hand[9];
+    const pinkyMcp = hand[17];
+
+    const handScale = Math.max(0.035, lmDist(wrist, middleMcp));
+
+    // Anchor cursor largely to index/middle knuckles + thumb-index midpoint so closing fingers to grab never jerks cursor
+    const rawCursorX =
+      indexMcp.x * 0.38 + middleMcp.x * 0.28 + (thumbTip.x + indexTip.x) * 0.17;
+    const rawCursorY =
+      indexMcp.y * 0.38 + middleMcp.y * 0.28 + (thumbTip.y + indexTip.y) * 0.17;
+    const targetX = Math.max(0.04, Math.min(0.96, 1 - rawCursorX));
+    const targetY = Math.max(0.05, Math.min(0.95, rawCursorY));
+
+    smoothX = smoothX * 0.5 + targetX * 0.5;
+    smoothY = smoothY * 0.5 + targetY * 0.5;
+
+    const tiltAngle = Math.atan2(indexMcp.y - pinkyMcp.y, indexMcp.x - pinkyMcp.x);
+    smoothTilt = smoothTilt * 0.55 + tiltAngle * 0.45;
+
+    // Finger openness across 4 fingers
+    const fingerTips = [8, 12, 16, 20];
+    const fingerMcps = [5, 9, 13, 17];
+    let ratioSum = 0;
+    let curledCount = 0;
+    for (let i = 0; i < 4; i++) {
+      const tipWrist = lmDist(wrist, hand[fingerTips[i]]);
+      const mcpWrist = Math.max(0.01, lmDist(wrist, hand[fingerMcps[i]]));
+      const r = tipWrist / mcpWrist;
+      ratioSum += r;
+      if (r < 1.28) curledCount += 1;
+    }
+    const avgRatio = ratioSum / 4;
+    const rawOpenness = Math.max(0, Math.min(1, (avgRatio - 0.96) / 0.84));
+    smoothOpenness = smoothOpenness * 0.45 + rawOpenness * 0.55;
+
+    // Pinch or fist grip detection with generous hysteresis & 2-frame release debounce
+    const pinchDist = dist2D(thumbTip.x, thumbTip.y, indexTip.x, indexTip.y) / handScale;
+    const pinchEngage = pinchDist < 0.44;
+    const pinchStay = pinchDist < 0.64;
+    const fistEngage = curledCount >= 3 && smoothOpenness < 0.38;
+    const fistStay = curledCount >= 2 && smoothOpenness < 0.50;
+
+    let isGrabbing = wasGrabbing;
+    if (wasGrabbing) {
+      if (pinchStay || fistStay) {
+        releaseConfirmFrames = 0;
+        isGrabbing = true;
+      } else {
+        releaseConfirmFrames += 1;
+        if (releaseConfirmFrames >= 2) {
+          isGrabbing = false;
+          releaseConfirmFrames = 0;
+        }
+      }
+    } else if (pinchEngage || fistEngage) {
+      isGrabbing = true;
+      releaseConfirmFrames = 0;
+    }
+
+    const grabJustStarted = !wasGrabbing && isGrabbing;
+    const grabJustEnded = wasGrabbing && !isGrabbing;
+    wasGrabbing = isGrabbing;
+
+    // Detect deliberate hand-opening gesture ("wenn ich sie so öffne")
+    if (smoothOpenness < 0.42 || isGrabbing) {
+      wasClosedBeforeOpen = true;
+    }
+    let openTriggered = false;
+    if (wasClosedBeforeOpen && !isGrabbing && smoothOpenness >= 0.78 && nowMs - lastOpenTriggerAt > 650) {
+      openTriggered = true;
+      wasClosedBeforeOpen = false;
+      lastOpenTriggerAt = nowMs;
+    }
+
+    // Only check horizontal swipe-away when hand is clearly open & NOT grabbing
+    const swipeDismissed =
+      !isGrabbing && smoothOpenness >= 0.58
+        ? swipeTracker.update(landmarks, nowMs)
+        : (swipeTracker.reset(), EMPTY_SWIPE_SAMPLE);
+
+    return {
+      hasHand: true,
+      cursorX: smoothX,
+      cursorY: smoothY,
+      handTiltZ: smoothTilt,
+      handOpenness: smoothOpenness,
+      openTriggered,
+      isGrabbing,
+      grabJustStarted,
+      grabJustEnded,
+      swipeDismissed,
+    };
+  };
+
+  return { update, reset };
+}
+
+export interface SingleHandThumbIndexDiveSample {
+  isActive: boolean;
+  /** Positive = thumb & index spreading apart (dive inside), negative = pinching together (pull out) */
+  zoomDelta: number;
+  pinchRatio: number;
+  cursorX: number;
+  cursorY: number;
+}
+
+const EMPTY_SINGLE_HAND_DIVE: SingleHandThumbIndexDiveSample = {
+  isActive: false,
+  zoomDelta: 0,
+  pinchRatio: 0,
+  cursorX: 0.5,
+  cursorY: 0.5,
+};
+
+/**
+ * Tracks single-hand thumb-to-index spread & pinch ("Daumen-Zeigefinger Bewegung")
+ * so users can smoothly zoom / dive inside equipped weapons & Iron Man holograms with one hand.
+ */
+export function createSingleHandThumbIndexDiveTracker() {
+  let prevSmoothRatio: number | null = null;
+  let prevRawRatio: number | null = null;
+  let smoothCursorX = 0.5;
+  let smoothCursorY = 0.5;
+  let spreadFrames = 0;
+  let pinchFrames = 0;
+  let missedFrames = 0;
+
+  const reset = () => {
+    prevSmoothRatio = null;
+    prevRawRatio = null;
+    spreadFrames = 0;
+    pinchFrames = 0;
+    missedFrames = 0;
+  };
+
+  const update = (
+    landmarks: NormalizedLandmark[][] | undefined
+  ): SingleHandThumbIndexDiveSample => {
+    // When two hands are visible, let the two-hand tracker take precedence cleanly
+    if (!landmarks || landmarks.length !== 1) {
+      missedFrames += 1;
+      if (missedFrames >= 4) reset();
+      return EMPTY_SINGLE_HAND_DIVE;
+    }
+
+    const pose = analyzeThumbIndexPose(landmarks[0]);
+    if (!pose.isValidThumbIndexPose) {
+      missedFrames += 1;
+      spreadFrames = 0;
+      pinchFrames = 0;
+      if (missedFrames >= 5) reset();
+      return EMPTY_SINGLE_HAND_DIVE;
+    }
+
+    missedFrames = 0;
+    const rawRatio = pose.pinchDist2D / Math.max(0.03, pose.handScale);
+    const targetX = Math.max(0.04, Math.min(0.96, 1 - pose.centerX));
+    const targetY = Math.max(0.04, Math.min(0.96, pose.centerY));
+    smoothCursorX = smoothCursorX * 0.45 + targetX * 0.55;
+    smoothCursorY = smoothCursorY * 0.45 + targetY * 0.55;
+
+    if (prevSmoothRatio === null || prevRawRatio === null) {
+      prevSmoothRatio = rawRatio;
+      prevRawRatio = rawRatio;
+      return {
+        isActive: true,
+        zoomDelta: 0,
+        pinchRatio: rawRatio,
+        cursorX: smoothCursorX,
+        cursorY: smoothCursorY,
+      };
+    }
+
+    const smoothRatio = prevSmoothRatio * 0.35 + rawRatio * 0.65;
+    const deltaSmooth = smoothRatio - prevSmoothRatio;
+    const deltaRaw = rawRatio - prevRawRatio;
+
+    prevSmoothRatio = smoothRatio;
+    prevRawRatio = rawRatio;
+
+    // Deliberate thumb-index widening -> dive into 3D model
+    if (deltaSmooth > 0.0085 && deltaRaw > 0.0035 && rawRatio > 0.24) {
+      spreadFrames += 1;
+      pinchFrames = 0;
+    } else if (deltaSmooth < -0.0085 && deltaRaw < -0.0035 && rawRatio < 1.25) {
+      pinchFrames += 1;
+      spreadFrames = 0;
+    } else {
+      spreadFrames = 0;
+      pinchFrames = 0;
+    }
+
+    let zoomDelta = 0;
+    if (spreadFrames >= 2) {
+      const boost = spreadFrames === 2 ? 1.55 : 1.15;
+      zoomDelta = Math.min(0.24, deltaSmooth * 3.1 * boost);
+    } else if (pinchFrames >= 2) {
+      const boost = pinchFrames === 2 ? 1.55 : 1.15;
+      zoomDelta = Math.max(-0.24, deltaSmooth * 3.1 * boost);
+    }
+
+    return {
+      isActive: true,
+      zoomDelta: Math.abs(zoomDelta) < 0.008 ? 0 : zoomDelta,
+      pinchRatio: smoothRatio,
+      cursorX: smoothCursorX,
+      cursorY: smoothCursorY,
+    };
+  };
+
+  return { update, reset };
+}
+
+
+
 
 

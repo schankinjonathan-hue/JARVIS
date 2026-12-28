@@ -105,6 +105,36 @@ function buildLiveVoiceWsUrl(): string {
   return `${protocol}//${window.location.host}/ws/live-voice`;
 }
 
+const ECHO_COOLDOWN_AFTER_AI_MS = 900;
+
+function normalizeForEchoCheck(text: string): string[] {
+  return text
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .split(' ')
+    .filter((w) => w.length >= 2);
+}
+
+function isLikelySelfEchoTranscript(candidate: string, aiReference: string): boolean {
+  const candWords = normalizeForEchoCheck(candidate);
+  const aiWords = normalizeForEchoCheck(aiReference);
+  if (candWords.length === 0 || aiWords.length === 0) return false;
+  const candJoined = candWords.join(' ');
+  const aiJoined = aiWords.join(' ');
+  if (candJoined.length >= 4 && aiJoined.includes(candJoined)) return true;
+  if (candWords.length <= 2) {
+    return candWords.every((w) => aiWords.includes(w));
+  }
+  const aiSet = new Set(aiWords);
+  let hits = 0;
+  for (const w of candWords) {
+    if (aiSet.has(w)) hits++;
+  }
+  return hits / candWords.length >= 0.6;
+}
+
 export function useLiveVoiceConversation(options: UseLiveVoiceConversationOptions) {
   const [status, setStatus] = useState<LiveConversationStatus>('idle');
   const [isMicMuted, setIsMicMuted] = useState(false);
@@ -137,11 +167,25 @@ export function useLiveVoiceConversation(options: UseLiveVoiceConversationOption
   const activeOutputSourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set());
   const videoIntervalRef = useRef<number | null>(null);
 
+  const isAiSpeakingRef = useRef(false);
+  const aiSpeechEndCooldownUntilRef = useRef(0);
+  const lastAiSpeechEndAtRef = useRef(0);
+  const lastAiSpokenTextRef = useRef('');
+  const sentMuteStreamEndRef = useRef(false);
+
   const liveUserAccRef = useRef('');
   const liveAiAccRef = useRef('');
   const pendingSourcesRef = useRef<LiveVoiceSource[]>([]);
 
-  const clearOutputQueue = useCallback(() => {
+  const isEchoGateActive = useCallback(() => {
+    return (
+      isAiSpeakingRef.current ||
+      activeOutputSourcesRef.current.size > 0 ||
+      Date.now() < aiSpeechEndCooldownUntilRef.current
+    );
+  }, []);
+
+  const clearOutputQueue = useCallback((cooldownMs = 0) => {
     for (const src of activeOutputSourcesRef.current) {
       try {
         src.onended = null;
@@ -157,13 +201,29 @@ export function useLiveVoiceConversation(options: UseLiveVoiceConversationOption
     } else {
       nextPlayTimeRef.current = 0;
     }
+    isAiSpeakingRef.current = false;
+    if (cooldownMs > 0) {
+      const nowMs = Date.now();
+      lastAiSpeechEndAtRef.current = nowMs;
+      aiSpeechEndCooldownUntilRef.current = Math.max(aiSpeechEndCooldownUntilRef.current, nowMs + cooldownMs);
+    } else {
+      aiSpeechEndCooldownUntilRef.current = 0;
+      sentMuteStreamEndRef.current = false;
+    }
     setIsAiSpeaking(false);
     setOutputLevel(0);
   }, []);
 
   const commitLiveTurn = useCallback(() => {
     const userFinal = liveUserAccRef.current.replace(/\s+/g, ' ').trim();
-    const aiFinal = liveAiAccRef.current.replace(/\s+/g, ' ').trim();
+    const rawAiFinal = liveAiAccRef.current.replace(/\s+/g, ' ').trim();
+    const isRefusalText =
+      /\b(?:i'?m|i\s+am)\s+(?:just|only|merely|strictly)?\s*(?:a|an)\s+(?:large\s+)?(?:language|text(?:-based)?)\s*(?:model|ai|assistant)\b|\b(?:can'?t|cannot|unable\s+to)\s+(?:help|assist)\s+with\s+that\b/i.test(
+        rawAiFinal
+      );
+    const aiFinal = isRefusalText
+      ? 'Verstanden. Sag mir kurz, was ich konkret für dich starten oder prüfen soll.'
+      : rawAiFinal;
     const sources = pendingSourcesRef.current.length ? [...pendingSourcesRef.current] : undefined;
 
     liveUserAccRef.current = '';
@@ -299,12 +359,36 @@ export function useLiveVoiceConversation(options: UseLiveVoiceConversationOption
     nextPlayTimeRef.current = startAt + buffer.duration;
 
     activeOutputSourcesRef.current.add(source);
+    if (!isAiSpeakingRef.current) {
+      isAiSpeakingRef.current = true;
+      setInputLevel(0);
+      if (!sentMuteStreamEndRef.current && wsRef.current?.readyState === WebSocket.OPEN) {
+        sentMuteStreamEndRef.current = true;
+        try {
+          wsRef.current.send(JSON.stringify({ type: 'audioStreamEnd' }));
+        } catch {
+          // Ignore send failure
+        }
+      }
+    }
+    const remainingMs = Math.max(0, (nextPlayTimeRef.current - now) * 1000);
+    aiSpeechEndCooldownUntilRef.current = Math.max(
+      aiSpeechEndCooldownUntilRef.current,
+      Date.now() + remainingMs + ECHO_COOLDOWN_AFTER_AI_MS
+    );
     setIsAiSpeaking(true);
     setOutputLevel(Math.min(100, Math.max(8, Math.round(rms * 380))));
 
     source.onended = () => {
       activeOutputSourcesRef.current.delete(source);
       if (activeOutputSourcesRef.current.size === 0) {
+        const endNowMs = Date.now();
+        isAiSpeakingRef.current = false;
+        lastAiSpeechEndAtRef.current = endNowMs;
+        aiSpeechEndCooldownUntilRef.current = Math.max(
+          aiSpeechEndCooldownUntilRef.current,
+          endNowMs + ECHO_COOLDOWN_AFTER_AI_MS
+        );
         setIsAiSpeaking(false);
         setOutputLevel(0);
       }
@@ -410,16 +494,33 @@ export function useLiveVoiceConversation(options: UseLiveVoiceConversationOption
           } else if (msg.type === 'audio' && typeof msg.data === 'string') {
             enqueuePcm24kAudio(msg.data);
           } else if (msg.type === 'inputTranscript' && typeof msg.text === 'string') {
+            const incomingText = msg.text.trim();
+            const recentAiRef = `${lastAiSpokenTextRef.current} ${liveAiAccRef.current}`.trim();
+            const withinEchoWindow =
+              isEchoGateActive() ||
+              (lastAiSpeechEndAtRef.current > 0 &&
+                Date.now() - lastAiSpeechEndAtRef.current < 5500);
+            if (
+              incomingText &&
+              withinEchoWindow &&
+              recentAiRef &&
+              isLikelySelfEchoTranscript(incomingText, recentAiRef)
+            ) {
+              return;
+            }
+            // If AI is actively outputting audio and echo gate is closed, ignore stray interim noise
+            if (isAiSpeakingRef.current && !msg.isFinal) {
+              return;
+            }
             // If user starts a new turn while previous AI text wasn't flushed yet, commit previous turn cleanly
             if (liveAiAccRef.current.trim()) {
               commitLiveTurn();
             }
             if (msg.isFinal) {
-              const incoming = msg.text.trim();
-              if (incoming) {
+              if (incomingText) {
                 liveUserAccRef.current = liveUserAccRef.current
-                  ? `${liveUserAccRef.current} ${incoming}`
-                  : incoming;
+                  ? `${liveUserAccRef.current} ${incomingText}`
+                  : incomingText;
               }
             } else {
               liveUserAccRef.current = msg.text;
@@ -427,9 +528,10 @@ export function useLiveVoiceConversation(options: UseLiveVoiceConversationOption
             setLiveUserText(liveUserAccRef.current.trim());
           } else if (msg.type === 'outputTranscript' && typeof msg.text === 'string') {
             liveAiAccRef.current += msg.text;
+            lastAiSpokenTextRef.current = liveAiAccRef.current.slice(-600);
             setLiveAiText(liveAiAccRef.current.trim());
           } else if (msg.type === 'interrupted') {
-            clearOutputQueue();
+            clearOutputQueue(400);
             commitLiveTurn();
           } else if (msg.type === 'turnComplete') {
             setToolStatusText(null);
@@ -495,9 +597,13 @@ export function useLiveVoiceConversation(options: UseLiveVoiceConversationOption
       processor.onaudioprocess = (ev) => {
         if (statusRef.current === 'idle' || statusRef.current === 'error') return;
         const inputData = ev.inputBuffer.getChannelData(0);
-        if (isMicMutedRef.current) {
+        const gatedByAi = isEchoGateActive();
+        if (isMicMutedRef.current || gatedByAi) {
           setInputLevel(0);
           return;
+        }
+        if (sentMuteStreamEndRef.current) {
+          sentMuteStreamEndRef.current = false;
         }
 
         let sumSq = 0;
@@ -524,7 +630,7 @@ export function useLiveVoiceConversation(options: UseLiveVoiceConversationOption
       processor.connect(silentGain);
       silentGain.connect(inputCtx.destination);
 
-      // Optional <= 1 FPS camera & screen frame sharing during live conversation
+      // Continuous camera & screen frame sharing during live conversation
       let frameTick = 0;
       videoIntervalRef.current = window.setInterval(() => {
         const activeWs = wsRef.current;
@@ -540,7 +646,6 @@ export function useLiveVoiceConversation(options: UseLiveVoiceConversationOption
         const camFrame = shareCam ? optionsRef.current.captureCameraFrame?.() : null;
 
         if (screenFrame && camFrame) {
-          // Send screen & camera alternately every ~1s so Gemini sees both continuously without saturating bandwidth
           const frame = frameTick % 2 === 0 ? screenFrame : camFrame;
           activeWs.send(JSON.stringify({ type: 'video', image: frame }));
         } else if (screenFrame) {
@@ -548,7 +653,7 @@ export function useLiveVoiceConversation(options: UseLiveVoiceConversationOption
         } else if (camFrame) {
           activeWs.send(JSON.stringify({ type: 'video', image: camFrame }));
         }
-      }, 1050);
+      }, 650);
     } catch (err: any) {
       const msg =
         err?.name === 'NotAllowedError'
@@ -559,7 +664,7 @@ export function useLiveVoiceConversation(options: UseLiveVoiceConversationOption
       setStatus('error');
       cleanupMediaAndSocket();
     }
-  }, [cleanupMediaAndSocket, clearOutputQueue, commitLiveTurn, enqueuePcm24kAudio]);
+  }, [cleanupMediaAndSocket, clearOutputQueue, commitLiveTurn, enqueuePcm24kAudio, isEchoGateActive]);
 
   const toggleConversation = useCallback(() => {
     if (statusRef.current === 'connected' || statusRef.current === 'connecting') {
@@ -592,7 +697,7 @@ export function useLiveVoiceConversation(options: UseLiveVoiceConversationOption
   }, []);
 
   const interruptOutput = useCallback(() => {
-    clearOutputQueue();
+    clearOutputQueue(400);
     commitLiveTurn();
   }, [clearOutputQueue, commitLiveTurn]);
 

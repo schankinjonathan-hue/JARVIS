@@ -21,7 +21,7 @@ import { GoogleTask } from '../services/tasks';
 interface Props {
   tasks: GoogleTask[];
   isLoading: boolean;
-  onAddTask: (title: string, opts?: { notes?: string; due?: string }) => Promise<void>;
+  onAddTask: (title: string, opts?: { notes?: string; due?: string }) => Promise<boolean | void>;
   onToggleTask: (id: string, currentStatus: 'needsAction' | 'completed') => Promise<void>;
   onDeleteTask?: (id: string) => Promise<void>;
   onRefresh?: () => void;
@@ -51,6 +51,7 @@ export const TasksHub: React.FC<Props> = ({
   const [breakdownById, setBreakdownById] = useState<Record<string, string[]>>({});
   const [breakdownError, setBreakdownError] = useState<string | null>(null);
   const [savingSubtasksId, setSavingSubtasksId] = useState<string | null>(null);
+  const [taskError, setTaskError] = useState<string | null>(null);
 
   const openCount = useMemo(() => tasks.filter((t) => t.status !== 'completed').length, [tasks]);
   const completedCount = useMemo(() => tasks.filter((t) => t.status === 'completed').length, [tasks]);
@@ -77,17 +78,23 @@ export const TasksHub: React.FC<Props> = ({
     const title = newTitle.trim();
     if (!title || isSubmitting) return;
     setIsSubmitting(true);
+    setTaskError(null);
     try {
       const dueIso = newDueDate ? `${newDueDate}T00:00:00.000Z` : undefined;
-      await onAddTask(title, {
+      const ok = await onAddTask(title, {
         notes: newNotes.trim() || undefined,
         due: dueIso,
       });
+      if (ok === false) {
+        setTaskError('Aufgabe konnte nicht in Google Tasks gespeichert werden.');
+        return;
+      }
       setNewTitle('');
       setNewNotes('');
       setNewDueDate('');
-    } catch (err) {
+    } catch (err: any) {
       console.error('Task add failed:', err);
+      setTaskError(err?.message || 'Aufgabe konnte nicht hinzugefügt werden.');
     } finally {
       setIsSubmitting(false);
     }
@@ -267,9 +274,9 @@ export const TasksHub: React.FC<Props> = ({
         </div>
       </div>
 
-      {breakdownError && (
+      {(breakdownError || taskError) && (
         <div className="p-2.5 rounded-xl bg-rose-950/60 border border-rose-500/40 text-xs text-rose-200">
-          {breakdownError}
+          {taskError || breakdownError}
         </div>
       )}
 
@@ -433,7 +440,7 @@ export const TasksHub: React.FC<Props> = ({
 
       {/* Workspace Quick Links (Docs & Slides) */}
       <div className="p-4 rounded-2xl bg-slate-950/60 border border-slate-800 space-y-2.5">
-        <h3 className="text-xs font-mono uppercase tracking-wider text-cyan-400">
+        <h3 className="text-xs font-mono font-semibold text-cyan-400">
           Verknüpfte Google Workspace Dienste
         </h3>
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">

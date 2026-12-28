@@ -21,9 +21,13 @@ import {
   Archive,
   MailOpen,
   Plus,
+  Paperclip,
+  Forward,
+  Copy,
+  X,
 } from 'lucide-react';
-import { EmailMessage } from '../services/gmail';
-import { CalendarEvent } from '../services/calendar';
+import { EmailMessage, extractRecentContacts, markEmailAsUnread, sendEmail } from '../services/gmail';
+import { CalendarEvent, createCalendarEvent } from '../services/calendar';
 import { ConfirmationRequest } from './ConfirmationModal';
 import {
   KundenAnfrageResult,
@@ -33,6 +37,7 @@ import {
 
 interface Props {
   emails: EmailMessage[];
+  sentEmails?: EmailMessage[];
   isLoading: boolean;
   onRefresh: () => void;
   onRunTriage: () => void;
@@ -41,8 +46,11 @@ interface Props {
   calendarEvents?: CalendarEvent[];
   isWorkspaceConnected?: boolean;
   userMd?: string;
+  senderName?: string;
+  senderEmail?: string;
   onOpenUserMdSettings?: () => void;
   onEmailReplyConfirmed?: (emailId: string) => void;
+  onEmailSent?: () => void;
   onConnectGoogle?: () => void;
   onMarkAsRead?: (id: string) => Promise<void>;
   onArchiveEmail?: (id: string) => Promise<void>;
@@ -50,6 +58,7 @@ interface Props {
 
 export const AutonomousEmailHub: React.FC<Props> = ({
   emails,
+  sentEmails = [],
   isLoading,
   onRefresh,
   onRunTriage,
@@ -58,8 +67,11 @@ export const AutonomousEmailHub: React.FC<Props> = ({
   calendarEvents = [],
   isWorkspaceConnected = false,
   userMd,
+  senderName = '',
+  senderEmail = '',
   onOpenUserMdSettings,
   onEmailReplyConfirmed,
+  onEmailSent,
   onConnectGoogle,
   onMarkAsRead,
   onArchiveEmail,
@@ -71,7 +83,7 @@ export const AutonomousEmailHub: React.FC<Props> = ({
 
   // Search & category filter
   const [searchQuery, setSearchQuery] = useState('');
-  const [emailFilter, setEmailFilter] = useState<'all' | 'unread' | 'urgent' | 'inquiries'>('all');
+  const [emailFilter, setEmailFilter] = useState<'all' | 'unread' | 'urgent' | 'inquiries' | 'sent'>('all');
 
   // Inline Compose New Email Panel
   const [showComposePanel, setShowComposePanel] = useState(false);
@@ -81,7 +93,20 @@ export const AutonomousEmailHub: React.FC<Props> = ({
   const [composeBody, setComposeBody] = useState('');
   const [isDraftingCompose, setIsDraftingCompose] = useState(false);
   const [composeError, setComposeError] = useState<string | null>(null);
+  const [emailStatusBanner, setEmailStatusBanner] = useState<string | null>(null);
   const [isMutatingEmail, setIsMutatingEmail] = useState(false);
+
+  const fromHeader = useMemo(() => {
+    const cleanEmail = senderEmail.trim();
+    if (!cleanEmail) return undefined;
+    const cleanName = senderName.trim();
+    return cleanName ? `${cleanName} <${cleanEmail}>` : cleanEmail;
+  }, [senderName, senderEmail]);
+
+  const recentContacts = useMemo(
+    () => extractRecentContacts([...emails, ...sentEmails], senderEmail),
+    [emails, sentEmails, senderEmail]
+  );
 
   // Skill kunden-anfrage state for selected email
   const [emailSkillResult, setEmailSkillResult] = useState<KundenAnfrageResult | null>(null);
@@ -108,7 +133,8 @@ export const AutonomousEmailHub: React.FC<Props> = ({
 
   const filteredEmails = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return emails.filter((e) => {
+    const sourceList = emailFilter === 'sent' ? sentEmails : emails;
+    return sourceList.filter((e) => {
       if (emailFilter === 'unread' && !e.isUnread) return false;
       if (
         emailFilter === 'urgent' &&
@@ -124,11 +150,12 @@ export const AutonomousEmailHub: React.FC<Props> = ({
         e.subject.toLowerCase().includes(q) ||
         e.senderName.toLowerCase().includes(q) ||
         e.from.toLowerCase().includes(q) ||
+        (e.to || '').toLowerCase().includes(q) ||
         (e.snippet || '').toLowerCase().includes(q) ||
         (e.summary || '').toLowerCase().includes(q)
       );
     });
-  }, [emails, searchQuery, emailFilter]);
+  }, [emails, sentEmails, searchQuery, emailFilter]);
 
   const handleGenerateComposeDraft = async () => {
     const hint = composeHint.trim() || composeSubject.trim();
@@ -140,10 +167,12 @@ export const AutonomousEmailHub: React.FC<Props> = ({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          prompt: hint,
           recipient: composeTo.trim() || 'Empfänger',
-          subjectHint: composeSubject.trim() || hint,
-          context: hint,
-          tone: 'freundlich, klar, Du-Form oder passend zum Kontext',
+          currentSubject: composeSubject.trim(),
+          currentBody: composeBody.trim(),
+          senderName: senderName.trim(),
+          tone: 'freundlich, klar, passend zum Kontext',
         }),
       });
       const data = await res.json().catch(() => ({}));
@@ -173,26 +202,65 @@ export const AutonomousEmailHub: React.FC<Props> = ({
         body: composeBody,
       },
       onConfirm: async (editedData) => {
-        const { sendEmail } = await import('../services/gmail');
+        const targetTo = editedData?.to || composeTo.trim();
         await sendEmail({
-          to: editedData?.to || composeTo.trim(),
+          to: targetTo,
+          cc: editedData?.cc,
+          bcc: editedData?.bcc,
+          from: fromHeader,
           subject: editedData?.subject || composeSubject.trim() || 'Mitteilung',
           body: editedData?.body || composeBody,
+          attachments: editedData?.attachments,
         });
+        onEmailSent?.();
         setShowComposePanel(false);
         setComposeTo('');
         setComposeSubject('');
         setComposeHint('');
         setComposeBody('');
+        showEmailStatus(`E-Mail an ${targetTo} erfolgreich versendet.`);
       },
     });
   };
+
+  const [copiedEmail, setCopiedEmail] = useState(false);
+
+  const showEmailStatus = (msg: string) => {
+    setEmailStatusBanner(msg);
+    if (feedbackTimerRef.current) window.clearTimeout(feedbackTimerRef.current);
+    feedbackTimerRef.current = window.setTimeout(() => setEmailStatusBanner(null), 6500);
+  };
+
+  const filterCounts = useMemo(() => {
+    let unread = 0;
+    let urgent = 0;
+    let inquiries = 0;
+    for (const e of emails) {
+      if (e.isUnread) unread += 1;
+      if (e.isEmergency || (e.urgencyScore && e.urgencyScore >= 7) || e.category === 'urgent') {
+        urgent += 1;
+      }
+      if (e.isCustomerInquiry) inquiries += 1;
+    }
+    return { unread, urgent, inquiries };
+  }, [emails]);
 
   React.useEffect(() => {
     return () => {
       if (feedbackTimerRef.current) window.clearTimeout(feedbackTimerRef.current);
     };
   }, []);
+
+  React.useEffect(() => {
+    if (!showComposePanel) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setShowComposePanel(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [showComposePanel]);
 
   const formatEmailDate = (raw: string, withTime = false) => {
     const ms = Date.parse(raw);
@@ -329,34 +397,48 @@ export const AutonomousEmailHub: React.FC<Props> = ({
     const textToSend = customReply || email.suggestedReply || '';
     if (!textToSend.trim()) return;
 
-    const replySubject = email.subject.startsWith('Re:') ? email.subject : `Re: ${email.subject}`;
+    const replySubject = /^re:/i.test(email.subject.trim()) ? email.subject : `Re: ${email.subject}`;
+    const defaultRecipient = email.isSent ? email.to || email.from : email.from;
 
     onRequestSendEmail({
       type: 'send_email',
-      title: 'E-Mail-Antwort absenden',
-      description: `Möchten Sie folgenden Antwortentwurf wirklich an ${email.senderName} (${email.from}) senden?`,
+      title: email.isSent ? 'Nachfass-E-Mail absenden' : 'E-Mail-Antwort absenden',
+      description: `${email.isSent ? 'Nachricht an' : 'Antwort an'} ${email.isSent ? defaultRecipient : email.senderName} vor dem Versand prüfen:`,
       details: {
-        Empfänger: email.from,
+        Empfänger: defaultRecipient,
         Betreff: replySubject,
         Antworttext: textToSend,
       },
       emailDraft: {
-        to: email.from,
+        to: defaultRecipient,
         subject: replySubject,
         body: textToSend,
+        inReplyTo: email.messageIdHeader || undefined,
+        threadId: email.threadId,
+        replyContext: {
+          senderName: email.senderName,
+          originalSubject: email.subject,
+          originalSnippet: email.snippet || email.bodyText?.slice(0, 350),
+        },
       },
       onConfirm: async (editedData) => {
-        const { sendEmail } = await import('../services/gmail');
+        const targetTo = editedData?.to || defaultRecipient;
         await sendEmail({
-          to: editedData?.to || email.from,
+          to: targetTo,
+          cc: editedData?.cc,
+          bcc: editedData?.bcc,
+          from: fromHeader,
           subject: editedData?.subject || replySubject,
           body: editedData?.body || textToSend,
-          inReplyTo: email.id,
+          inReplyTo: email.messageIdHeader || undefined,
           threadId: email.threadId,
+          attachments: editedData?.attachments,
         });
         onEmailReplyConfirmed?.(email.id);
+        onEmailSent?.();
         setSelectedEmail(null);
         setEmailSkillResult(null);
+        showEmailStatus(`Antwort an ${targetTo} erfolgreich versendet.`);
       },
     });
   };
@@ -367,7 +449,7 @@ export const AutonomousEmailHub: React.FC<Props> = ({
     const emailMatch = senderRaw.match(/([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/);
     const to = emailMatch ? emailMatch[1] : '';
     const subject = manualSubject.trim()
-      ? manualSubject.trim().startsWith('Re:')
+      ? /^re:/i.test(manualSubject.trim())
         ? manualSubject.trim()
         : `Re: ${manualSubject.trim()}`
       : 'Antwort auf deine Anfrage';
@@ -384,17 +466,23 @@ export const AutonomousEmailHub: React.FC<Props> = ({
         body: manualDraftText,
       },
       onConfirm: async (editedData) => {
-        const { sendEmail } = await import('../services/gmail');
+        const targetTo = editedData?.to || to;
         await sendEmail({
-          to: editedData?.to || to,
+          to: targetTo,
+          cc: editedData?.cc,
+          bcc: editedData?.bcc,
+          from: fromHeader,
           subject: editedData?.subject || subject,
           body: editedData?.body || manualDraftText,
+          attachments: editedData?.attachments,
         });
+        onEmailSent?.();
         setManualSkillResult(null);
         setManualDraftText('');
         setManualInquiryText('');
         setManualSender('');
         setManualSubject('');
+        showEmailStatus(`Kundenanfrage-Antwort an ${targetTo} versendet.`);
       },
     });
   };
@@ -434,7 +522,6 @@ export const AutonomousEmailHub: React.FC<Props> = ({
         Kontext: `Aus E-Mail: ${email.subject}`,
       },
       onConfirm: async () => {
-        const { createCalendarEvent } = await import('../services/calendar');
         await createCalendarEvent({
           summary: title,
           startDateTime,
@@ -509,6 +596,22 @@ export const AutonomousEmailHub: React.FC<Props> = ({
         <div className="p-2.5 rounded-xl bg-slate-900 border border-slate-700 text-xs font-mono text-slate-200 flex items-center gap-2">
           <CheckCircle className="w-4 h-4 text-emerald-400 shrink-0" />
           <span>{discordFeedback}</span>
+        </div>
+      )}
+
+      {emailStatusBanner && (
+        <div className="p-3 rounded-xl bg-emerald-950/60 border border-emerald-500/40 text-xs text-emerald-200 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <CheckCircle className="w-4 h-4 text-emerald-400 shrink-0" />
+            <span>{emailStatusBanner}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setEmailStatusBanner(null)}
+            className="text-emerald-300 hover:text-white text-[11px] font-medium px-2 py-0.5 rounded-lg hover:bg-emerald-900/50 cursor-pointer"
+          >
+            OK
+          </button>
         </div>
       )}
 
@@ -608,10 +711,10 @@ export const AutonomousEmailHub: React.FC<Props> = ({
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <input
-              type="email"
+              type="text"
               value={composeTo}
               onChange={(e) => setComposeTo(e.target.value)}
-              placeholder="Empfänger (z. B. name@firma.de)"
+              placeholder="Empfänger (z. B. name@firma.de, weitere mit Komma)"
               className="px-3.5 py-2 rounded-xl bg-slate-900 border border-slate-800 focus:border-cyan-400 focus:outline-none text-xs text-white placeholder-slate-500"
             />
             <input
@@ -623,12 +726,34 @@ export const AutonomousEmailHub: React.FC<Props> = ({
             />
           </div>
 
+          {recentContacts.length > 0 && !composeTo.includes('@') && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] text-slate-500">Kontakte:</span>
+              {recentContacts.slice(0, 4).map((c) => (
+                <button
+                  key={c.email}
+                  type="button"
+                  onClick={() => setComposeTo(c.email)}
+                  className="px-2 py-0.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 text-[11px] text-cyan-300 cursor-pointer transition"
+                >
+                  {c.name}
+                </button>
+              ))}
+            </div>
+          )}
+
           <div className="flex flex-col sm:flex-row gap-2">
             <input
               type="text"
               value={composeHint}
               onChange={(e) => setComposeHint(e.target.value)}
-              placeholder="Stichworte / KI-Auftrag (z. B. Termin morgen auf 16 Uhr verschieben)"
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !isDraftingCompose && (composeHint.trim() || composeSubject.trim())) {
+                  e.preventDefault();
+                  void handleGenerateComposeDraft();
+                }
+              }}
+              placeholder="Stichworte / KI-Auftrag (Enter = KI-Entwurf erstellen)"
               className="flex-1 px-3.5 py-2 rounded-xl bg-slate-900 border border-slate-800 focus:border-cyan-400 focus:outline-none text-xs text-white placeholder-slate-500"
             />
             <button
@@ -651,8 +776,14 @@ export const AutonomousEmailHub: React.FC<Props> = ({
           <textarea
             value={composeBody}
             onChange={(e) => setComposeBody(e.target.value)}
+            onKeyDown={(e) => {
+              if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && composeBody.trim()) {
+                e.preventDefault();
+                handleSendComposedEmail();
+              }
+            }}
             rows={5}
-            placeholder="Nachrichtentext..."
+            placeholder="Nachrichtentext... (Strg+Enter für Prüfen & Senden)"
             className="w-full p-3.5 rounded-xl bg-slate-900 border border-slate-800 focus:border-cyan-400 focus:outline-none text-xs text-slate-100 leading-relaxed resize-y placeholder-slate-500"
           />
 
@@ -886,17 +1017,28 @@ export const AutonomousEmailHub: React.FC<Props> = ({
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             placeholder="E-Mails nach Absender, Betreff oder Inhalt durchsuchen..."
-            className="w-full pl-9 pr-3.5 py-2 rounded-xl bg-slate-950/70 border border-slate-800 focus:border-cyan-400 focus:outline-none text-xs text-white placeholder-slate-500"
+            className="w-full pl-9 pr-9 py-2 rounded-xl bg-slate-950/70 border border-slate-800 focus:border-cyan-400 focus:outline-none text-xs text-white placeholder-slate-500"
           />
+          {searchQuery && (
+            <button
+              type="button"
+              onClick={() => setSearchQuery('')}
+              aria-label="Suche leeren"
+              className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 rounded-md text-slate-400 hover:text-white hover:bg-slate-800 transition cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
         </div>
 
         <div className="inline-flex p-1 rounded-xl bg-slate-900 border border-slate-800 gap-1 shrink-0 overflow-x-auto">
           {(
             [
               { id: 'all', label: `Alle (${emails.length})` },
-              { id: 'unread', label: `Ungelesen (${emails.filter((e) => e.isUnread).length})` },
-              { id: 'urgent', label: 'Dringend' },
-              { id: 'inquiries', label: 'Kundenanfragen' },
+              { id: 'unread', label: `Ungelesen (${filterCounts.unread})` },
+              { id: 'urgent', label: `Dringend (${filterCounts.urgent})` },
+              { id: 'inquiries', label: `Kundenanfragen (${filterCounts.inquiries})` },
+              { id: 'sent', label: `Gesendet (${sentEmails.length})` },
             ] as const
           ).map((opt) => (
             <button
@@ -925,9 +1067,11 @@ export const AutonomousEmailHub: React.FC<Props> = ({
               <p className="text-xs">
                 {!isWorkspaceConnected
                   ? 'Gmail ist aktuell nicht verbunden. Verbinde dein Google-Konto für Live-Analysen.'
-                  : emails.length > 0
-                    ? 'Keine E-Mails passen zu diesem Filter.'
-                    : 'Keine aktuellen E-Mails im Posteingang gefunden.'}
+                  : emailFilter === 'sent'
+                    ? 'Noch keine gesendeten E-Mails gefunden.'
+                    : emails.length > 0
+                      ? 'Keine E-Mails passen zu diesem Filter.'
+                      : 'Keine aktuellen E-Mails im Posteingang gefunden.'}
               </p>
               {!isWorkspaceConnected && onConnectGoogle && (
                 <button
@@ -957,14 +1101,20 @@ export const AutonomousEmailHub: React.FC<Props> = ({
               >
                 <div className="flex items-center justify-between gap-2 mb-1.5">
                   <div className="flex items-center gap-2 min-w-0">
-                    {email.isUnread && (
+                    {email.isUnread && !email.isSent && (
                       <span className="w-2 h-2 rounded-full bg-cyan-400 shrink-0" aria-label="Ungelesen" />
                     )}
                     <span className="text-xs font-semibold text-slate-200 truncate">
-                      {email.senderName}
+                      {email.isSent ? `An: ${email.to || email.senderName}` : email.senderName}
                     </span>
                   </div>
-                  {getCategoryLabel(email)}
+                  {email.isSent ? (
+                    <span className="px-2 py-0.5 text-[11px] font-medium rounded-md bg-emerald-950/80 text-emerald-300 border border-emerald-500/40 shrink-0">
+                      Gesendet
+                    </span>
+                  ) : (
+                    getCategoryLabel(email)
+                  )}
                 </div>
 
                 <h4 className="text-sm font-medium text-white mb-1 truncate">{email.subject}</h4>
@@ -978,7 +1128,12 @@ export const AutonomousEmailHub: React.FC<Props> = ({
                 )}
 
                 <div className="flex items-center justify-between gap-2 text-[11px] text-slate-500 pt-2 border-t border-slate-800/60">
-                  <span className="font-mono tabular-nums">{formatEmailDate(email.date)}</span>
+                  <span className="font-mono tabular-nums flex items-center gap-1.5">
+                    <span>{formatEmailDate(email.date)}</span>
+                    {email.hasAttachments && (
+                      <Paperclip className="w-3 h-3 text-cyan-400" aria-label="Hat Anhang" />
+                    )}
+                  </span>
                   <div className="flex items-center gap-2 truncate">
                     {email.isCustomerInquiry && (
                       <span className={email.inquiryStatus === 'unklar' ? 'text-amber-300 font-medium' : 'text-emerald-300 font-medium'}>
@@ -1010,18 +1165,71 @@ export const AutonomousEmailHub: React.FC<Props> = ({
             <div className="flex items-start justify-between gap-3 pb-3 border-b border-slate-800">
               <div className="min-w-0">
                 <div className="flex flex-wrap items-center gap-2 mb-1">
-                  {getCategoryLabel(selectedEmail)}
+                  {selectedEmail.isSent ? (
+                    <span className="px-2 py-0.5 text-[11px] font-medium rounded-md bg-emerald-950/80 text-emerald-300 border border-emerald-500/40 shrink-0">
+                      Gesendet
+                    </span>
+                  ) : (
+                    getCategoryLabel(selectedEmail)
+                  )}
                   <span aria-hidden="true" className="text-slate-600">·</span>
                   <span className="text-xs text-slate-400 font-mono tabular-nums">
                     {formatEmailDate(selectedEmail.date, true)}
                   </span>
                 </div>
                 <h3 className="text-sm sm:text-base font-bold text-white">{selectedEmail.subject}</h3>
-                <p className="text-xs text-slate-300 mt-0.5 truncate">Von: {selectedEmail.from}</p>
+                {selectedEmail.isSent ? (
+                  <p className="text-xs text-slate-300 mt-0.5 truncate">An: {selectedEmail.to || selectedEmail.from}</p>
+                ) : (
+                  <p className="text-xs text-slate-300 mt-0.5 truncate">
+                    Von: {selectedEmail.from}
+                    {selectedEmail.to ? ` · An: ${selectedEmail.to}` : ''}
+                  </p>
+                )}
               </div>
 
               <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
-                {selectedEmail.isUnread && onMarkAsRead && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const fwdSubject = /^wg:|fwd:/i.test(selectedEmail.subject.trim())
+                      ? selectedEmail.subject
+                      : `Fwd: ${selectedEmail.subject}`;
+                    const fwdBody = `\n\n--- Weitergeleitete Nachricht ---\nVon: ${selectedEmail.from}\nDatum: ${formatEmailDate(selectedEmail.date, true)}\nBetreff: ${selectedEmail.subject}\n\n${selectedEmail.bodyText || selectedEmail.snippet}`;
+                    setComposeTo('');
+                    setComposeSubject(fwdSubject);
+                    setComposeBody(fwdBody);
+                    setComposeHint('');
+                    setShowComposePanel(true);
+                  }}
+                  className="text-xs text-slate-300 hover:text-cyan-300 px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-700 hover:border-cyan-500/40 flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
+                  title="E-Mail weiterleiten"
+                >
+                  <Forward className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Weiterleiten</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText(
+                        `Betreff: ${selectedEmail.subject}\nVon: ${selectedEmail.from}\n\n${selectedEmail.bodyText || selectedEmail.snippet}`
+                      );
+                      setCopiedEmail(true);
+                      window.setTimeout(() => setCopiedEmail(false), 1800);
+                    } catch {
+                      // Clipboard unavailable
+                    }
+                  }}
+                  className="text-xs text-slate-300 hover:text-white px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-700 hover:border-slate-500 flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
+                  title="E-Mail-Text kopieren"
+                >
+                  {copiedEmail ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                  <span className="hidden sm:inline">{copiedEmail ? 'Kopiert' : 'Kopieren'}</span>
+                </button>
+
+                {!selectedEmail.isSent && (selectedEmail.isUnread && onMarkAsRead ? (
                   <button
                     type="button"
                     disabled={isMutatingEmail}
@@ -1030,6 +1238,7 @@ export const AutonomousEmailHub: React.FC<Props> = ({
                       try {
                         await onMarkAsRead(selectedEmail.id);
                         setSelectedEmail((prev) => (prev ? { ...prev, isUnread: false } : null));
+                        showEmailStatus('Als gelesen markiert.');
                       } finally {
                         setIsMutatingEmail(false);
                       }
@@ -1037,11 +1246,33 @@ export const AutonomousEmailHub: React.FC<Props> = ({
                     className="text-xs text-cyan-300 hover:text-white px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-700 hover:border-cyan-500/40 flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-50"
                   >
                     <MailOpen className="w-3.5 h-3.5" />
-                    <span>Als gelesen</span>
+                    <span>Gelesen</span>
                   </button>
-                )}
+                ) : (
+                  <button
+                    type="button"
+                    disabled={isMutatingEmail}
+                    onClick={async () => {
+                      setIsMutatingEmail(true);
+                      try {
+                        await markEmailAsUnread(selectedEmail.id);
+                        setSelectedEmail((prev) => (prev ? { ...prev, isUnread: true } : null));
+                        onRefresh();
+                        showEmailStatus('Als ungelesen markiert.');
+                      } catch (err: any) {
+                        setEmailSkillError(err?.message || 'Status konnte nicht geändert werden.');
+                      } finally {
+                        setIsMutatingEmail(false);
+                      }
+                    }}
+                    className="text-xs text-slate-300 hover:text-cyan-300 px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-700 hover:border-cyan-500/40 flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-50"
+                  >
+                    <Mail className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">Ungelesen</span>
+                  </button>
+                ))}
 
-                {onArchiveEmail && (
+                {!selectedEmail.isSent && onArchiveEmail && (
                   <button
                     type="button"
                     disabled={isMutatingEmail}
@@ -1051,6 +1282,7 @@ export const AutonomousEmailHub: React.FC<Props> = ({
                         const targetId = selectedEmail.id;
                         await onArchiveEmail(targetId);
                         setSelectedEmail(null);
+                        showEmailStatus('E-Mail archiviert.');
                       } finally {
                         setIsMutatingEmail(false);
                       }
@@ -1058,7 +1290,7 @@ export const AutonomousEmailHub: React.FC<Props> = ({
                     className="text-xs text-slate-300 hover:text-amber-300 px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-700 hover:border-amber-500/40 flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-50"
                   >
                     <Archive className="w-3.5 h-3.5" />
-                    <span>Archivieren</span>
+                    <span className="hidden sm:inline">Archiv</span>
                   </button>
                 )}
 
@@ -1072,8 +1304,16 @@ export const AutonomousEmailHub: React.FC<Props> = ({
               </div>
             </div>
 
+            {selectedEmail.hasAttachments && selectedEmail.attachmentNames && selectedEmail.attachmentNames.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-cyan-300">
+                <Paperclip className="w-3.5 h-3.5 shrink-0" />
+                <span className="text-slate-400">Anhänge:</span>
+                <span>{selectedEmail.attachmentNames.join(' · ')}</span>
+              </div>
+            )}
+
             {/* Email Body preview */}
-            <div className="p-3.5 rounded-xl bg-slate-900/60 border border-slate-800 text-xs text-slate-300 leading-relaxed max-h-44 overflow-y-auto font-sans whitespace-pre-wrap">
+            <div className="p-3.5 rounded-xl bg-slate-900/60 border border-slate-800 text-xs text-slate-300 leading-relaxed max-h-56 overflow-y-auto font-sans whitespace-pre-wrap">
               {selectedEmail.bodyText || selectedEmail.snippet}
             </div>
 
@@ -1199,7 +1439,11 @@ export const AutonomousEmailHub: React.FC<Props> = ({
               <div className="flex items-center justify-between gap-2">
                 <label className="text-xs font-mono text-cyan-400 flex items-center gap-1.5">
                   <Sparkles className="w-3.5 h-3.5" />
-                  <span>Entwurf an {selectedEmail.senderName}:</span>
+                  <span>
+                    {selectedEmail.isSent
+                      ? `Nachfassen an ${selectedEmail.to || selectedEmail.senderName}:`
+                      : `Entwurf an ${selectedEmail.senderName}:`}
+                  </span>
                 </label>
                 <span className={`text-[11px] font-mono tabular-nums ${selectedWordCount > 120 ? 'text-amber-300' : 'text-slate-400'}`}>
                   {selectedWordCount} Wörter · vor Versand editierbar

@@ -3,6 +3,38 @@ let screenVideoEl: HTMLVideoElement | null = null;
 let screenCanvas: HTMLCanvasElement | null = null;
 let endedCallback: (() => void) | null = null;
 
+export type ScreenShareErrorCode = 'UNSUPPORTED' | 'IFRAME_BLOCKED' | 'DENIED' | 'FAILED';
+
+export class ScreenShareError extends Error {
+  code: ScreenShareErrorCode;
+  constructor(code: ScreenShareErrorCode, message: string) {
+    super(message);
+    this.name = 'ScreenShareError';
+    this.code = code;
+  }
+}
+
+export function isRunningInIframe(): boolean {
+  try {
+    return typeof window !== 'undefined' && window.self !== window.top;
+  } catch {
+    return true;
+  }
+}
+
+export function isDisplayCapturePolicyBlocked(): boolean {
+  try {
+    const doc: any = typeof document !== 'undefined' ? document : null;
+    const policy = doc?.permissionsPolicy || doc?.featurePolicy;
+    if (policy && typeof policy.allowsFeature === 'function') {
+      return policy.allowsFeature('display-capture') === false;
+    }
+  } catch {
+    // ignore policy inspection errors
+  }
+  return false;
+}
+
 function cleanupVideoElement() {
   if (screenVideoEl) {
     try {
@@ -41,7 +73,23 @@ export function isScreenShareActive(): boolean {
 
 export async function startScreenShareSession(onEnded?: () => void): Promise<MediaStream> {
   if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getDisplayMedia) {
-    throw new Error('Bildschirmfreigabe wird von diesem Browser oder dieser Umgebung nicht unterstützt.');
+    if (isRunningInIframe()) {
+      throw new ScreenShareError(
+        'IFRAME_BLOCKED',
+        'Bildschirmfreigabe ist in dieser eingebetteten Ansicht deaktiviert.'
+      );
+    }
+    throw new ScreenShareError(
+      'UNSUPPORTED',
+      'Bildschirmfreigabe wird von diesem Browser leider nicht unterstützt.'
+    );
+  }
+
+  if (isDisplayCapturePolicyBlocked()) {
+    throw new ScreenShareError(
+      'IFRAME_BLOCKED',
+      'Bildschirmfreigabe wird vom eingebetteten Fenster blockiert. Öffne die App dafür in einem neuen Tab.'
+    );
   }
 
   stopScreenShareSession();
@@ -56,11 +104,35 @@ export async function startScreenShareSession(onEnded?: () => void): Promise<Med
       audio: false,
     });
   } catch (err: any) {
-    const name = err?.name || '';
-    if (name === 'NotAllowedError' || name === 'PermissionDeniedError' || name === 'AbortError') {
-      throw new Error('Bildschirmfreigabe wurde abgebrochen oder nicht erlaubt.');
+    const name = String(err?.name || '');
+    const rawMsg = String(err?.message || '');
+    const policyBlocked =
+      /permissions?\s*policy|feature\s*['"]?display-capture['"]?|disallowed|cross-origin/i.test(rawMsg) ||
+      (name === 'NotAllowedError' && isRunningInIframe() && /policy|disallowed/i.test(rawMsg)) ||
+      name === 'SecurityError';
+
+    if (policyBlocked) {
+      throw new ScreenShareError(
+        'IFRAME_BLOCKED',
+        'Bildschirmfreigabe wird in der eingebetteten Vorschau vom Browser blockiert. Öffne die App direkt im neuen Tab.'
+      );
     }
-    throw new Error(err?.message || 'Bildschirmfreigabe konnte nicht gestartet werden.');
+    if (name === 'NotAllowedError' || name === 'PermissionDeniedError' || name === 'AbortError') {
+      if (isRunningInIframe()) {
+        throw new ScreenShareError(
+          'IFRAME_BLOCKED',
+          'Bildschirmfreigabe wurde abgebrochen oder vom Vorschau-Fenster blockiert. Falls kein Auswahlfenster erschien, öffne die App im neuen Tab.'
+        );
+      }
+      throw new ScreenShareError(
+        'DENIED',
+        'Bildschirmfreigabe wurde abgebrochen oder nicht erlaubt.'
+      );
+    }
+    throw new ScreenShareError(
+      'FAILED',
+      rawMsg || 'Bildschirmfreigabe konnte nicht gestartet werden.'
+    );
   }
 
   activeScreenStream = stream;

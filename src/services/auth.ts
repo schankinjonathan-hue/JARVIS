@@ -41,38 +41,22 @@ export const SCOPES = [
 const provider = new GoogleAuthProvider();
 SCOPES.forEach((scope) => provider.addScope(scope));
 
-const ACCESS_TOKEN_KEY = 'jarvis_google_access_token';
-const ACCESS_TOKEN_META_KEY = 'jarvis_google_access_token_meta';
-const TOKEN_MAX_AGE_MS = 55 * 60 * 1000;
+const LEGACY_ACCESS_TOKEN_KEY = 'jarvis_google_access_token';
+const LEGACY_ACCESS_TOKEN_META_KEY = 'jarvis_google_access_token_meta';
 
-function readStoredAccessToken(): string | null {
+function clearLegacyStoredTokens(): void {
   try {
-    const sess = sessionStorage.getItem(ACCESS_TOKEN_KEY);
-    if (sess) return sess;
+    sessionStorage.removeItem(LEGACY_ACCESS_TOKEN_KEY);
+    localStorage.removeItem(LEGACY_ACCESS_TOKEN_META_KEY);
   } catch {
-    // ignore
+    // ignore storage access errors
   }
-  try {
-    const raw = localStorage.getItem(ACCESS_TOKEN_META_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw);
-    if (
-      parsed &&
-      typeof parsed.token === 'string' &&
-      parsed.token &&
-      typeof parsed.savedAt === 'number' &&
-      Date.now() - parsed.savedAt < TOKEN_MAX_AGE_MS
-    ) {
-      return parsed.token;
-    }
-    localStorage.removeItem(ACCESS_TOKEN_META_KEY);
-  } catch {
-    // ignore
-  }
-  return null;
 }
 
-let cachedAccessToken: string | null = readStoredAccessToken();
+clearLegacyStoredTokens();
+
+// Strictly in-memory OAuth access token cache (never stored in Web Storage)
+let cachedAccessToken: string | null = null;
 
 const tokenListeners = new Set<(token: string | null) => void>();
 
@@ -115,31 +99,12 @@ export const googleSignIn = async (): Promise<{
 };
 
 export const getAccessToken = async (): Promise<string | null> => {
-  if (cachedAccessToken) return cachedAccessToken;
-  const stored = readStoredAccessToken();
-  if (stored) {
-    cachedAccessToken = stored;
-    return stored;
-  }
-  return null;
+  return cachedAccessToken;
 };
 
 export const setAccessTokenInMemory = (token: string | null) => {
   cachedAccessToken = token;
-  try {
-    if (token) {
-      sessionStorage.setItem(ACCESS_TOKEN_KEY, token);
-      localStorage.setItem(
-        ACCESS_TOKEN_META_KEY,
-        JSON.stringify({ token, savedAt: Date.now() })
-      );
-    } else {
-      sessionStorage.removeItem(ACCESS_TOKEN_KEY);
-      localStorage.removeItem(ACCESS_TOKEN_META_KEY);
-    }
-  } catch {
-    // Ignore storage errors
-  }
+  clearLegacyStoredTokens();
   tokenListeners.forEach((cb) => cb(token));
 };
 

@@ -21,11 +21,11 @@ interface Props {
   buildPercent?: number;
   buildError?: string | null;
   isMinimized: boolean;
-  hasWebsiteDockBelow?: boolean;
   onToggleMinimize: (minimized: boolean) => void;
   onExpandStudio: (bp: GeneratedBlueprint) => void;
   onSelectVersion?: (bp: GeneratedBlueprint) => void;
   onDismissError?: () => void;
+  onClose?: () => void;
 }
 
 export const BlueprintCornerDock: React.FC<Props> = ({
@@ -35,11 +35,11 @@ export const BlueprintCornerDock: React.FC<Props> = ({
   buildPercent = 0,
   buildError = null,
   isMinimized,
-  hasWebsiteDockBelow = false,
   onToggleMinimize,
   onExpandStudio,
   onSelectVersion,
   onDismissError,
+  onClose,
 }) => {
   const [isExporting, setIsExporting] = useState(false);
   const revokeTimerRef = useRef<number | null>(null);
@@ -100,14 +100,10 @@ export const BlueprintCornerDock: React.FC<Props> = ({
     }
   };
 
-  const dockPositionClass = hasWebsiteDockBelow
-    ? 'fixed bottom-4 left-4 z-40'
-    : 'fixed bottom-4 left-1/2 -translate-x-1/2 sm:left-auto sm:translate-x-0 sm:right-4 z-40';
-
   if (isMinimized) {
     return (
-      <div className={`${dockPositionClass} max-w-[calc(100vw-2rem)]`}>
-        <div className="relative flex items-center gap-2.5 px-3.5 py-2 rounded-xl bg-[#030712]/92 backdrop-blur-2xl border border-sky-500/35 shadow-[0_14px_45px_rgba(2,6,23,0.85)] overflow-hidden">
+      <div className="pointer-events-auto max-w-full">
+        <div className="relative flex items-center gap-2.5 px-3.5 py-2 rounded-xl bg-[#030712]/95 border border-sky-500/35 shadow-[0_14px_45px_rgba(2,6,23,0.85)] overflow-hidden">
           {isBuilding ? (
             <div className="w-3.5 h-3.5 border-2 border-sky-400 border-t-transparent rounded-full animate-spin shrink-0" />
           ) : buildError ? (
@@ -158,11 +154,29 @@ export const BlueprintCornerDock: React.FC<Props> = ({
             type="button"
             onClick={() => onToggleMinimize(false)}
             className="p-1.5 rounded-lg bg-slate-900/90 hover:bg-slate-800 border border-white/10 hover:border-sky-500/40 text-sky-300 hover:text-white transition cursor-pointer shrink-0"
-            title="Vorschau einblenden"
-            aria-label="Vorschau einblenden"
+            title="Vorschau ausklappen"
+            aria-label="Vorschau ausklappen"
           >
-            <ChevronUp className="w-3.5 h-3.5" />
+            <ChevronDown className="w-3.5 h-3.5" />
           </button>
+
+          {!isBuilding && (onClose || onDismissError) && (
+            <button
+              type="button"
+              onClick={() => {
+                if (buildError && !blueprint && onDismissError) {
+                  onDismissError();
+                } else {
+                  onClose?.();
+                }
+              }}
+              className="p-1.5 rounded-lg bg-slate-900/90 hover:bg-rose-950/80 border border-white/10 hover:border-rose-500/40 text-slate-400 hover:text-rose-200 transition cursor-pointer shrink-0"
+              title="Bauplan-Vorschau schließen"
+              aria-label="Bauplan-Vorschau schließen"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
         </div>
       </div>
     );
@@ -170,8 +184,8 @@ export const BlueprintCornerDock: React.FC<Props> = ({
 
   return (
     <aside
-      aria-label="Bauplan-Vorschau"
-      className={`${dockPositionClass} w-[340px] sm:w-[410px] max-w-[calc(100vw-2rem)] rounded-2xl bg-[#030712]/94 backdrop-blur-2xl border border-sky-500/35 shadow-[0_24px_65px_rgba(2,6,23,0.9)] overflow-hidden flex flex-col`}
+      aria-label="Bauplan-Vorschau oben rechts"
+      className="pointer-events-auto relative w-[340px] sm:w-[410px] max-w-full rounded-2xl bg-[#030712]/95 border border-sky-500/35 shadow-[0_24px_65px_rgba(2,6,23,0.9)] overflow-hidden flex flex-col"
     >
       <div className="px-3.5 py-2.5 border-b border-white/10 bg-[#040a1c]/90 flex items-center justify-between gap-2 shrink-0">
         <div className="flex items-center gap-2 min-w-0">
@@ -258,15 +272,28 @@ export const BlueprintCornerDock: React.FC<Props> = ({
               <X className="w-3.5 h-3.5" />
             </button>
           ) : (
-            <button
-              type="button"
-              onClick={() => onToggleMinimize(true)}
-              className="p-1.5 rounded-lg bg-slate-900/90 hover:bg-slate-800 border border-white/10 hover:border-sky-500/40 text-slate-300 hover:text-white transition cursor-pointer shrink-0"
-              title="Einklappen"
-              aria-label="Einklappen"
-            >
-              <ChevronDown className="w-3.5 h-3.5" />
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={() => onToggleMinimize(true)}
+                className="p-1.5 rounded-lg bg-slate-900/90 hover:bg-slate-800 border border-white/10 hover:border-sky-500/40 text-slate-300 hover:text-white transition cursor-pointer shrink-0"
+                title="Nach oben einklappen"
+                aria-label="Nach oben einklappen"
+              >
+                <ChevronUp className="w-3.5 h-3.5" />
+              </button>
+              {!isBuilding && onClose && (
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="p-1.5 rounded-lg bg-slate-900/90 hover:bg-rose-950/80 border border-white/10 hover:border-rose-500/40 text-slate-400 hover:text-rose-200 transition cursor-pointer shrink-0"
+                  title="Bauplan-Vorschau schließen"
+                  aria-label="Bauplan-Vorschau schließen"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </>
           )}
         </div>
       </div>

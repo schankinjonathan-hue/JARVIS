@@ -3,6 +3,7 @@ import http from 'http';
 import dotenv from 'dotenv';
 import path from 'path';
 import fs from 'fs';
+import os from 'os';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, Type, ThinkingLevel, Modality, LiveServerMessage } from '@google/genai';
 import { WebSocketServer, WebSocket } from 'ws';
@@ -48,6 +49,462 @@ const ai = new GoogleGenAI({
     },
   },
 });
+
+// Live API (BidiGenerateContent) and TTS (speechMetadata/speechConfig) require v1beta on @google/genai >= 3.x
+const liveAi = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY,
+  apiVersion: 'v1beta',
+  httpOptions: {
+    headers: {
+      'User-Agent': 'aistudio-build',
+    },
+  },
+});
+
+const ttsAi = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY,
+  apiVersion: 'v1beta',
+  httpOptions: {
+    headers: {
+      'User-Agent': 'aistudio-build',
+    },
+  },
+});
+
+function isLanguageModelRefusal(text: string): boolean {
+  const raw = String(text || '').trim();
+  if (!raw) return false;
+  return (
+    /\b(?:i'?m|i\s+am)\s+(?:just|only|merely|strictly)?\s*(?:a|an)\s+(?:large\s+)?(?:language|text(?:-based)?)\s*(?:model|ai|assistant)\b/i.test(
+      raw
+    ) ||
+    /\bas\s+an\s+ai(?:\s+language)?\s+model\b/i.test(raw) ||
+    /\b(?:language\s+model|text-based\s+(?:ai|assistant|model))\b.*\b(?:can'?t|cannot|unable|don'?t\s+have)\b/i.test(
+      raw
+    ) ||
+    /\b(?:can'?t|cannot|unable\s+to)\s+(?:help|assist)\s+with\s+that\b/i.test(raw) ||
+    /\b(?:i'?m\s+sorry|sorry),?\s+(?:but\s+)?i\s+(?:can'?t|cannot)\s+(?:help|assist|do\s+that|access|see|perform)\b/i.test(
+      raw
+    ) ||
+    /\bich\s+bin\s+(?:nur|lediglich)\s+ein(?:e)?\s+(?:ki-?)?(?:sprachmodell|textbasierte(?:s)?\s+(?:ki|modell|assistent))\b/i.test(
+      raw
+    )
+  );
+}
+
+function isPotentialRefusalPrefix(text: string): boolean {
+  const trimmed = String(text || '').trim().toLowerCase();
+  if (!trimmed) return false;
+  if (isLanguageModelRefusal(trimmed)) return true;
+  if (trimmed.length <= 44) {
+    return /^(?:i['’]?m\b|i am\b|as an ai\b|sorry\b|i can['’]?t\b|i cannot\b|ich bin nur\b)/.test(trimmed);
+  }
+  return false;
+}
+
+function canonicalizeJarvisToolName(rawName: string): string {
+  const lower = String(rawName || '').trim().toLowerCase();
+  if (
+    lower === 'create_event' ||
+    lower === 'add_event' ||
+    lower === 'schedule_event' ||
+    lower === 'create_calendar_event' ||
+    lower === 'termin_eintragen'
+  ) {
+    return 'create_event';
+  }
+  if (
+    lower === 'build_website' ||
+    lower === 'create_website' ||
+    lower === 'generate_website' ||
+    lower === 'update_website' ||
+    lower === 'website'
+  ) {
+    return 'build_website';
+  }
+  if (
+    lower === 'open_ironman_arsenal' ||
+    lower === 'show_ironman_arsenal' ||
+    lower === 'unlock_ironman' ||
+    lower === 'ironman_arsenal'
+  ) {
+    return 'open_ironman_arsenal';
+  }
+  if (
+    lower === 'close_ironman_arsenal' ||
+    lower === 'hide_ironman' ||
+    lower === 'lock_ironman'
+  ) {
+    return 'close_ironman_arsenal';
+  }
+  if (
+    lower === 'open_weapons_arsenal' ||
+    lower === 'show_weapons_arsenal' ||
+    lower === 'unlock_weapons' ||
+    lower === 'weapons_arsenal' ||
+    lower === 'handwaffen'
+  ) {
+    return 'open_weapons_arsenal';
+  }
+  if (
+    lower === 'close_weapons_arsenal' ||
+    lower === 'hide_weapons' ||
+    lower === 'dismiss_weapons' ||
+    lower === 'waffen_weg'
+  ) {
+    return 'close_weapons_arsenal';
+  }
+  if (
+    lower === 'restore_dismissed_items' ||
+    lower === 'restore_all_items' ||
+    lower === 'restore_hologram_items' ||
+    lower === 'bring_back_items' ||
+    lower === 'alle_sachen_wieder' ||
+    lower === 'stehl_alle_sachen_wiederher' ||
+    lower === 'stell_alle_sachen_wiederher'
+  ) {
+    return 'restore_dismissed_items';
+  }
+  if (
+    lower === 'remove_hologram_item' ||
+    lower === 'delete_hologram_item' ||
+    lower === 'hide_hologram_item' ||
+    lower === 'delete_weapon' ||
+    lower === 'remove_weapon' ||
+    lower === 'remove_arc_reactor' ||
+    lower === 'delete_arc_reactor' ||
+    lower === 'waffe_loeschen' ||
+    lower === 'sache_loeschen'
+  ) {
+    return 'remove_hologram_item';
+  }
+  if (
+    lower === 'computer_control' ||
+    lower === 'control_computer' ||
+    lower === 'pc_control' ||
+    lower === 'desktop_control' ||
+    lower === 'computer_steuern' ||
+    lower === 'open_app' ||
+    lower === 'open_website' ||
+    lower === 'take_screenshot'
+  ) {
+    return 'computer_control';
+  }
+  if (
+    lower === 'new_chat' ||
+    lower === 'create_new_chat' ||
+    lower === 'start_new_chat' ||
+    lower === 'neuer_chat'
+  ) {
+    return 'new_chat';
+  }
+  if (
+    lower === 'delete_chat' ||
+    lower === 'delete_current_chat' ||
+    lower === 'remove_chat' ||
+    lower === 'chat_loeschen'
+  ) {
+    return 'delete_chat';
+  }
+  if (
+    lower === 'open_pc_bridge' ||
+    lower === 'pc_bridge' ||
+    lower === 'pc_bruecke' ||
+    lower === 'pc_brücke'
+  ) {
+    return 'open_pc_bridge';
+  }
+  if (
+    lower === 'get_polizeiflash_karte' ||
+    lower === 'polizeiflash_karte' ||
+    lower === 'polizeiflash' ||
+    lower === 'get_polizeiflash'
+  ) {
+    return 'get_polizeiflash_karte';
+  }
+  if (
+    lower === 'compose_email' ||
+    lower === 'draft_email' ||
+    lower === 'send_email' ||
+    lower === 'write_email' ||
+    lower === 'email_schreiben' ||
+    lower === 'email_senden'
+  ) {
+    return 'compose_email';
+  }
+  if (
+    lower === 'get_hall_of_armour' ||
+    lower === 'get_hall_of_armor' ||
+    lower === 'hall_of_armour' ||
+    lower === 'hall_of_armor' ||
+    lower === 'mikemarvel'
+  ) {
+    return 'get_hall_of_armour';
+  }
+  return lower;
+}
+
+function normalizeInlineToolPayload(fnName: string, rawArgs: Record<string, any>): Record<string, any> {
+  const canonical = canonicalizeJarvisToolName(fnName);
+  const normalizedPayload: Record<string, any> = rawArgs && typeof rawArgs === 'object' ? { ...rawArgs } : {};
+  if (canonical === 'create_event') {
+    if (!normalizedPayload.summary && (normalizedPayload.title || normalizedPayload.name)) {
+      normalizedPayload.summary = String(normalizedPayload.title || normalizedPayload.name).trim();
+    }
+    if (!normalizedPayload.startDateTime && (normalizedPayload.start_time || normalizedPayload.start)) {
+      normalizedPayload.startDateTime = String(normalizedPayload.start_time || normalizedPayload.start).trim();
+    }
+    if (!normalizedPayload.endDateTime && (normalizedPayload.end_time || normalizedPayload.end)) {
+      normalizedPayload.endDateTime = String(normalizedPayload.end_time || normalizedPayload.end).trim();
+    }
+    if (!normalizedPayload.startDateTime && normalizedPayload.date) {
+      const dateStr = String(normalizedPayload.date).trim();
+      const rawTime = String(normalizedPayload.time || '09:00').trim().replace(/\s*Uhr$/i, '');
+      const timeMatch = rawTime.match(/^(\d{1,2})(?::(\d{2}))?/);
+      const hh = timeMatch ? Number(timeMatch[1]) : 9;
+      const mm = timeMatch && timeMatch[2] ? Number(timeMatch[2]) : 0;
+      const hhStr = String(Number.isFinite(hh) ? hh : 9).padStart(2, '0');
+      const mmStr = String(Number.isFinite(mm) ? mm : 0).padStart(2, '0');
+      normalizedPayload.startDateTime = `${dateStr}T${hhStr}:${mmStr}:00`;
+      if (!normalizedPayload.endDateTime) {
+        const endHour = Number.isFinite(hh) ? (hh + 1) % 24 : 10;
+        normalizedPayload.endDateTime = `${dateStr}T${String(endHour).padStart(2, '0')}:${mmStr}:00`;
+      }
+    } else if (normalizedPayload.startDateTime && !normalizedPayload.endDateTime) {
+      const startMatch = String(normalizedPayload.startDateTime).match(/^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2})(?::\d{2})?/);
+      if (startMatch) {
+        const endHour = (Number(startMatch[2]) + 1) % 24;
+        normalizedPayload.endDateTime = `${startMatch[1]}T${String(endHour).padStart(2, '0')}:${startMatch[3]}:00`;
+      }
+    }
+    if (typeof normalizedPayload.description !== 'string') normalizedPayload.description = '';
+    if (typeof normalizedPayload.location !== 'string') normalizedPayload.location = '';
+  } else if (canonical === 'toggle_camera' || canonical === 'toggle_screen_share') {
+    if (typeof normalizedPayload.enabled !== 'boolean') {
+      normalizedPayload.enabled = normalizedPayload.enabled === 'false' ? false : true;
+    }
+  } else if (canonical === 'remove_hologram_item') {
+    if (!normalizedPayload.item) {
+      const candidate =
+        normalizedPayload.target ||
+        normalizedPayload.name ||
+        normalizedPayload.weapon ||
+        normalizedPayload.mode ||
+        'current';
+      normalizedPayload.item = String(candidate).trim();
+    }
+  } else if (canonical === 'computer_control') {
+    if (!normalizedPayload.action) {
+      const lowerFn = String(fnName || '').trim().toLowerCase();
+      if (lowerFn === 'open_website') normalizedPayload.action = 'open_url';
+      else if (lowerFn === 'open_app') normalizedPayload.action = 'launch_app';
+      else if (
+        normalizedPayload.fromX != null ||
+        normalizedPayload.fromY != null ||
+        normalizedPayload.fromXPercent != null ||
+        normalizedPayload.fromYPercent != null
+      ) {
+        normalizedPayload.action = 'mouse_drag';
+      } else if (normalizedPayload.button || normalizedPayload.doubleClick) normalizedPayload.action = 'mouse_click';
+      else if (
+        normalizedPayload.x != null ||
+        normalizedPayload.y != null ||
+        normalizedPayload.dx != null ||
+        normalizedPayload.dy != null ||
+        normalizedPayload.xPercent != null ||
+        normalizedPayload.yPercent != null
+      ) {
+        normalizedPayload.action = 'mouse_move';
+      } else if (normalizedPayload.url) normalizedPayload.action = 'open_url';
+      else if (normalizedPayload.query) normalizedPayload.action = 'search_web';
+      else if (normalizedPayload.text) normalizedPayload.action = 'type_text';
+      else if (normalizedPayload.appName) normalizedPayload.action = 'launch_app';
+      else if (normalizedPayload.key || normalizedPayload.keys) normalizedPayload.action = 'press_key';
+      else if (normalizedPayload.volumeAction) normalizedPayload.action = 'volume';
+      else normalizedPayload.action = 'system_info';
+    }
+  } else if (canonical === 'compose_email') {
+    if (!normalizedPayload.to && (normalizedPayload.recipient || normalizedPayload.email)) {
+      normalizedPayload.to = String(normalizedPayload.recipient || normalizedPayload.email).trim();
+    }
+    if (!normalizedPayload.body && (normalizedPayload.text || normalizedPayload.content || normalizedPayload.message)) {
+      normalizedPayload.body = String(
+        normalizedPayload.text || normalizedPayload.content || normalizedPayload.message
+      ).trim();
+    }
+    if (!normalizedPayload.subject && normalizedPayload.title) {
+      normalizedPayload.subject = String(normalizedPayload.title).trim();
+    }
+  }
+  return normalizedPayload;
+}
+
+function extractBalancedJsonObjectAt(str: string, openBraceIndex: number): string | null {
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = openBraceIndex; i < str.length; i += 1) {
+    const ch = str[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\' && inString) {
+      escaped = true;
+      continue;
+    }
+    if (ch === '"') {
+      inString = !inString;
+      continue;
+    }
+    if (!inString) {
+      if (ch === '{') depth += 1;
+      else if (ch === '}') {
+        depth -= 1;
+        if (depth === 0) {
+          return str.slice(openBraceIndex, i + 1);
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function parseInlineCallArgs(rawArgsStr: string): Record<string, any> {
+  const result: Record<string, any> = {};
+  const argRegex = /([a-zA-Z0-9_]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|(true|false|-?\d+(?:\.\d+)?))/gi;
+  let m: RegExpExecArray | null;
+  while ((m = argRegex.exec(rawArgsStr)) !== null) {
+    const key = m[1];
+    if (m[2] !== undefined) result[key] = m[2];
+    else if (m[3] !== undefined) result[key] = m[3];
+    else if (m[4] !== undefined) {
+      if (m[4].toLowerCase() === 'true') result[key] = true;
+      else if (m[4].toLowerCase() === 'false') result[key] = false;
+      else result[key] = Number(m[4]);
+    }
+  }
+  return result;
+}
+
+function extractInlineLiveToolCall(raw: string): {
+  action: { type: string; title: string; description: string; payload: Record<string, any> } | null;
+  cleanedText: string;
+} {
+  const trimmed = String(raw || '')
+    .replace(/`{2,3}(?:json)?\s*/gi, '')
+    .replace(/`{2,3}\s*/g, '')
+    .trim();
+  const bracketMatch = trimmed.match(/\[([A-Z0-9_]+)\s*:\s*(\{[\s\S]*?\})\]/);
+  if (bracketMatch) {
+    try {
+      const fnName = canonicalizeJarvisToolName(bracketMatch[1]);
+      const rawArgs = JSON.parse(bracketMatch[2]);
+      const normalizedPayload = normalizeInlineToolPayload(fnName, rawArgs);
+      return {
+        action: { type: fnName, title: fnName, description: '', payload: normalizedPayload },
+        cleanedText: trimmed.replace(bracketMatch[0], '').trim(),
+      };
+    } catch {
+      // Fall through to JSON object matcher
+    }
+  }
+
+  const nameKeyMatch = trimmed.match(/\{[\s\S]{0,80}"(?:name|tool)"\s*:\s*"([a-zA-Z0-9_]+)"/);
+  if (nameKeyMatch && typeof nameKeyMatch.index === 'number') {
+    const jsonSlice = extractBalancedJsonObjectAt(trimmed, nameKeyMatch.index);
+    if (jsonSlice) {
+      try {
+        const parsed = JSON.parse(jsonSlice);
+        const fnName = canonicalizeJarvisToolName(String(parsed?.name || parsed?.tool || ''));
+        const rawArgs =
+          (parsed?.arguments && typeof parsed.arguments === 'object' ? parsed.arguments : null) ||
+          (parsed?.args && typeof parsed.args === 'object' ? parsed.args : null) ||
+          (parsed?.parameters && typeof parsed.parameters === 'object' ? parsed.parameters : null) ||
+          (parsed?.payload && typeof parsed.payload === 'object' ? parsed.payload : null) ||
+          {};
+        if (fnName) {
+          const normalizedPayload = normalizeInlineToolPayload(fnName, rawArgs);
+          const remainder = trimmed.replace(jsonSlice, '').trim();
+          return {
+            action: {
+              type: fnName,
+              title: fnName,
+              description: '',
+              payload: normalizedPayload,
+            },
+            cleanedText: remainder,
+          };
+        }
+      } catch {
+        // Fall through to function-call syntax
+      }
+    }
+  }
+
+  const callSyntaxMatch = trimmed.match(
+    /\b(create_event|add_event|schedule_event|create_calendar_event|termin_eintragen|toggle_camera|toggle_screen_share|open_ironman_arsenal|close_ironman_arsenal|open_weapons_arsenal|close_weapons_arsenal|remove_hologram_item|restore_dismissed_items|computer_control|open_pc_bridge|get_polizeiflash_karte|get_hall_of_armour|build_website|create_blueprint|plan_day|set_timer|play_music|save_preference|set_personality|set_voice|create_task|clear_chat|new_chat|delete_chat)\s*\(([^)\n]*)\)/i
+  );
+  if (callSyntaxMatch) {
+    const fnName = canonicalizeJarvisToolName(callSyntaxMatch[1]);
+    const rawArgs = parseInlineCallArgs(callSyntaxMatch[2] || '');
+    const normalizedPayload = normalizeInlineToolPayload(fnName, rawArgs);
+    return {
+      action: {
+        type: fnName,
+        title: fnName,
+        description: '',
+        payload: normalizedPayload,
+      },
+      cleanedText: trimmed.replace(callSyntaxMatch[0], '').trim(),
+    };
+  }
+
+  return { action: null, cleanedText: trimmed };
+}
+
+const LIVE_MODEL_CANDIDATES = ['gemini-4-live', 'gemini-3.8-live'] as const;
+
+async function connectLiveWithModelFallback(params: {
+  config: Record<string, any>;
+  callbacks: {
+    onmessage: (message: LiveServerMessage) => void;
+    onopen?: () => void;
+    onerror?: (err: any) => void;
+    onclose?: (ev?: any) => void;
+  };
+}): Promise<{ session: any; model: string }> {
+  let lastErr: any;
+  const now = Date.now();
+  const ordered = [
+    ...LIVE_MODEL_CANDIDATES.filter((m) => !getActiveModelCooldown(m, now)),
+    ...LIVE_MODEL_CANDIDATES.filter((m) => getActiveModelCooldown(m, now)?.reason === 'transient'),
+  ];
+  const modelsToTry = ordered.length > 0 ? ordered : [...LIVE_MODEL_CANDIDATES];
+
+  for (const model of modelsToTry) {
+    try {
+      const session = await liveAi.live.connect({
+        model,
+        config: params.config,
+        callbacks: params.callbacks,
+      });
+      modelCooldownState.delete(model);
+      return { session, model };
+    } catch (err: any) {
+      lastErr = err;
+      if (isTransientGeminiError(err)) {
+        setModelCooldown(model, 45_000, 'transient');
+      } else if (isQuotaError(err)) {
+        setModelCooldown(model, 5 * 60_000, 'quota');
+      } else if (isModelUnavailableError(err)) {
+        setModelCooldown(model, 12 * 60 * 60_000, 'unavailable');
+      }
+      console.info(`[LiveConnect] ${model} failed (${String(err?.message || err).slice(0, 90)})`);
+    }
+  }
+  throw lastErr || new Error('Live API connection failed');
+}
 
 type CooldownReason = 'quota' | 'unavailable' | 'transient';
 const modelCooldownState = new Map<string, { until: number; reason: CooldownReason }>();
@@ -386,10 +843,10 @@ function sanitizeAndEnhanceWebsiteHtml(rawHtml: string, fallbackTitle: string): 
     html = html.slice(htmlTagIdx);
   }
 
-  // Strip fragile external placeholder/stock photo URLs (replace src on <img> with inline SVG data fallback if any leaked)
+  // Strip fragile external placeholder/stock photo URLs (replace src on <img> with vibrant inline SVG data fallback if any leaked)
   html = html.replace(
     /https?:\/\/(?:images\.unsplash\.com|source\.unsplash\.com|picsum\.photos|via\.placeholder\.com|placeholder\.com)\/[^\s"'<>)]+/gi,
-    "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 800 500'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%230f172a'/%3E%3Cstop offset='100%25' stop-color='%231e293b'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='800' height='500' fill='url(%23g)'/%3E%3Ccircle cx='400' cy='250' r='90' fill='none' stroke='%2338bdf8' stroke-opacity='0.35' stroke-width='2'/%3E%3C/svg%3E"
+    "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 800 500'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%236366f1'/%3E%3Cstop offset='50%25' stop-color='%23ec4899'/%3E%3Cstop offset='100%25' stop-color='%23f59e0b'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='800' height='500' fill='url(%23g)'/%3E%3Ccircle cx='240' cy='180' r='130' fill='%23ffffff' fill-opacity='0.14'/%3E%3Ccircle cx='600' cy='340' r='160' fill='%23fde047' fill-opacity='0.18'/%3E%3Cpath d='M0 390 Q200 310 400 370 T800 340 L800 500 L0 500 Z' fill='%230f172a' fill-opacity='0.16'/%3E%3C/svg%3E"
   );
 
   // Wrap bare fragment in full document if model returned body-only HTML
@@ -479,7 +936,7 @@ function parseRequestedWebsiteScale(prompt: string): {
   }
   const wantsLarger =
     targetBytes > 0 ||
-    /\b(?:größer|grösser|umfangreicher|ausführlicher|detaillierter|mehr\s+inhalt|mehr\s+sektionen|erweitere|vergrößere|vergrössere|ausbauen|große\s+(?:web)?seite|riesig)\b/i.test(
+    /\b(?:groß|gross|große|grosse|großen|grossen|größer|grösser|xxl|mega|riesig|episch|umfangreich|umfangreicher|ausführlich|ausführlicher|detailliert|detaillierter|mehr\s+inhalt|mehr\s+sektionen|erweitere|vergrößere|vergrössere|ausbauen|komplett|vollständig|portal|magazin|onlineshop|online-shop|shop|flagship)\b/i.test(
       raw
     );
   return { targetBytes, wantsLarger, label };
@@ -545,11 +1002,11 @@ const liveChatCooldownUntil = { value: 0 };
 const LIVE_JARVIS_TOOLS: any[] = [
   {
     name: 'build_website',
-    description: 'Erstellt eine neue Website/Web-App oder ändert eine aktive Website.',
+    description: 'Erstellt eine große, farbige, moderne und interaktive Website/Web-App (passend zum Thema und Wunschfarben) oder ändert eine aktive Website.',
     parameters: {
       type: Type.OBJECT,
       properties: {
-        prompt: { type: Type.STRING, description: 'Beschreibung oder Änderungswunsch der Website' },
+        prompt: { type: Type.STRING, description: 'Ausführliche Beschreibung, Stil, gewünschte Farben, Umfang oder Änderungswunsch der Website' },
         title: { type: Type.STRING, description: 'Kurzer Titel der Website' },
         isUpdate: { type: Type.BOOLEAN, description: 'true bei Änderung einer bestehenden Website' },
       },
@@ -648,7 +1105,17 @@ const LIVE_JARVIS_TOOLS: any[] = [
   },
   {
     name: 'clear_chat',
-    description: 'Löscht bzw. bereinigt den aktuellen Chatverlauf.',
+    description: 'Leert die Nachrichten des aktuellen Chats.',
+    parameters: { type: Type.OBJECT, properties: {} },
+  },
+  {
+    name: 'new_chat',
+    description: 'Startet einen komplett neuen Chat und setzt die Ansicht auf den normalen J.A.R.V.I.S.-Kreis (Sphäre) zurück.',
+    parameters: { type: Type.OBJECT, properties: {} },
+  },
+  {
+    name: 'delete_chat',
+    description: 'Löscht den aktuellen oder letzten Chat dauerhaft aus dem Verlauf und startet einen frischen Chat mit dem Kreis.',
     parameters: { type: Type.OBJECT, properties: {} },
   },
   {
@@ -689,6 +1156,23 @@ const LIVE_JARVIS_TOOLS: any[] = [
     },
   },
   {
+    name: 'compose_email',
+    description:
+      'Erstellt einen E-Mail-Entwurf (Empfänger, optional CC/BCC, Betreff, vollständig formulierter Text) und öffnet das Prüf- & Senden-Fenster zur Bestätigung durch den Nutzer (sendet niemals blind ohne Bestätigung).',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        to: { type: Type.STRING, description: 'Empfänger-E-Mail-Adresse oder Empfängername (falls bekannt)' },
+        cc: { type: Type.STRING, description: 'Optionale CC-Empfänger' },
+        bcc: { type: Type.STRING, description: 'Optionale BCC-Empfänger' },
+        subject: { type: Type.STRING, description: 'Prägnanter Betreff der E-Mail' },
+        body: { type: Type.STRING, description: 'Vollständiger, sendebereiter E-Mail-Text inkl. Anrede und Grußformel' },
+        tone: { type: Type.STRING, description: 'Gewünschter Tonfall (z. B. locker, professionell, formell)' },
+      },
+      required: ['subject', 'body'],
+    },
+  },
+  {
     name: 'kunden_anfrage',
     description: 'Beantwortet eine eingehende Kundenanfrage (Preis, Verfügbarkeit, Zusammenarbeit) als Entwurf anhand von USER.md und Kalender — niemals selbst senden.',
     parameters: {
@@ -699,6 +1183,182 @@ const LIVE_JARVIS_TOOLS: any[] = [
         senderEmail: { type: Type.STRING, description: 'E-Mail des Kunden falls bekannt' },
       },
       required: ['inquiryText'],
+    },
+  },
+  {
+    name: 'open_ironman_arsenal',
+    description: 'Schaltet die Stark-Hologramm-Werkbank (Mark 85 Anzug, Repulsor-Hand, Flugstiefel & Arc Reactor) frei. NUR aufrufen, wenn der Nutzer ausdrücklich "Gib mir alles was du für Iron Man hast" oder sinngemäß alles für Iron Man verlangt!',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        focus: {
+          type: Type.STRING,
+          description: 'arsenal für die gesamte Werkbank (Standard), oder ironman, hand, boots, reactor',
+        },
+      },
+    },
+  },
+  {
+    name: 'close_ironman_arsenal',
+    description: 'Blendet alle Iron-Man-Hologramme wieder komplett aus und kehrt zur normalen J.A.R.V.I.S.-Sphäre zurück.',
+    parameters: { type: Type.OBJECT, properties: {} },
+  },
+  {
+    name: 'open_weapons_arsenal',
+    description: 'Schaltet das 3D-Handwaffen-Arsenal frei (Pistole, Sniper, Bombe, Sturmgewehr & Granate) zum Öffnen, Greifen und Wegwischen per Handgeste. NUR aufrufen, wenn der Nutzer ausdrücklich nach Handwaffen oder Waffen verlangt (z. B. "Gib mir alle Handwaffen").',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        focus: {
+          type: Type.STRING,
+          description: 'weapons (Standard), weapon_pistol, weapon_sniper, weapon_bomb, weapon_rifle, weapon_grenade',
+        },
+      },
+    },
+  },
+  {
+    name: 'close_weapons_arsenal',
+    description: 'Wischt alle Handwaffen-Hologramme weg und kehrt zur Sphäre zurück.',
+    parameters: { type: Type.OBJECT, properties: {} },
+  },
+  {
+    name: 'remove_hologram_item',
+    description:
+      'Löscht oder entfernt ein einzelnes 3D-Hologramm (z. B. eine bestimmte Waffe wie Pistole, Sniper, Bombe, Sturmgewehr, Granate oder ein Iron-Man-Teil wie Arc Reactor, Mark 85, Repulsor-Hand, Flugstiefel), wenn der Nutzer z. B. "lösch eine waffe", "lösch die pistole" oder "lösch den arc reactor" sagt.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        item: {
+          type: Type.STRING,
+          description:
+            'weapon_pistol, weapon_sniper, weapon_bomb, weapon_rifle, weapon_grenade, reactor, ironman, hand, boots oder current',
+        },
+      },
+      required: ['item'],
+    },
+  },
+  {
+    name: 'restore_dismissed_items',
+    description:
+      'Bringt alle zuvor gelöschten, weggewischten oder ausgeblendeten 3D-Objekte wieder zurück, wenn der Nutzer z. B. "Gib alle Sachen wieder", "Stehl alle sachen wiederher", "Stell alle Sachen wieder her" oder "Alles wiederherstellen" sagt.',
+    parameters: { type: Type.OBJECT, properties: {} },
+  },
+  {
+    name: 'open_pc_bridge',
+    description:
+      'Öffnet das Verbindungsfenster der PC-Brücke (PC Bridge), um den echten Mauszeiger und das Schreiben in beliebige Desktop-Programme auf Windows oder macOS zu verbinden.',
+    parameters: { type: Type.OBJECT, properties: {} },
+  },
+  {
+    name: 'get_polizeiflash_karte',
+    description:
+      'Liest aktuelle Schweizer Polizeimeldungen direkt live von https://polizeiflash.ch/karte/ (optional gefiltert nach Kanton, Gemeinde/Ort oder Stichwort).',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        query: {
+          type: Type.STRING,
+          description: 'Optionaler Filter nach Kanton (z. B. ZH, BE, Zürich, Bern), Gemeinde/Ort oder Stichwort',
+        },
+        limit: {
+          type: Type.INTEGER,
+          description: 'Maximale Anzahl Meldungen (1 bis 25, Standard 10)',
+        },
+      },
+    },
+  },
+  {
+    name: 'get_hall_of_armour',
+    description:
+      'Liest Informationen über alle Iron-Man-Rüstungen (Mark 1 bis Mark 85, Status, Erstes Erscheinen, Codename, Details) direkt live von https://mikemarvel.wordpress.com/hall-of-armour/.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        query: {
+          type: Type.STRING,
+          description: 'Optionaler Filter nach Rüstung/Mark-Nummer (z. B. Mark 42, Mark 85, Hulkbuster, Iron Man 3)',
+        },
+        limit: {
+          type: Type.INTEGER,
+          description: 'Maximale Anzahl Rüstungen (1 bis 55, Standard 10)',
+        },
+      },
+    },
+  },
+  {
+    name: 'computer_control',
+    description:
+      'Steuert den gesamten Computer des Nutzers direkt (auch im Hintergrund über die PC-Brücke): Mauszeiger führen (mouse_move), Mausklick/Rechtsklick/Doppelklick (mouse_click mit target oder xPercent/yPercent), Drag-and-Drop (mouse_drag mit fromXPercent/fromYPercent nach xPercent/yPercent), Mausrad scrollen (mouse_scroll), Websites & Plattformen SOFORT DIREKT öffnen ohne Links auszugeben (open_url / open_tab), Desktop-Programme direkt starten (launch_app), Text ÜBERALL direkt schreiben — in jedes Programm, jeden Browser, Chat, Suchfeld oder Word (type_text), Tasten & System-Kürzel inkl. Windows-Taste/Win+D/Win+E/Alt+F4/F1-F12 (press_key, hotkey), offene Fenster auflisten & steuern (list_windows, window_control: focus/minimize/maximize/restore/close/snap_left/snap_right/show_desktop/switch/kill), Ordner & lokale Pfade öffnen (open_path: Downloads, Desktop, Dokumente, Bilder, Musik, Videos, Papierkorb oder Pfad), Systemsteuerung (system_control: lock, sleep, shutdown, restart, cancel_shutdown, brightness_up, brightness_down, brightness_set, dark_mode, light_mode, empty_recycle_bin, wifi_settings, bluetooth_settings, display_settings, sound_settings, show_desktop, task_manager), Lautstärke inkl. Prozentwert (volume mit volumeAction oder level 0-100), Konsolenbefehle (run_command), Zwischenablage (clipboard_copy), Screenshot (screenshot), Vollbild (fullscreen), Medien (media_control), Scrollen (scroll), Dauersicht (activate_vision) und Systemstatus (system_info). WICHTIG: Niemals URLs oder Weblinks in der Antwort ausgeben!',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        action: {
+          type: Type.STRING,
+          description:
+            'mouse_move, mouse_click, mouse_scroll, mouse_drag, open_tab, open_url, search_web, launch_app, type_text, press_key, hotkey, window_control, list_windows, open_path, system_control, run_command, volume, clipboard_copy, screenshot, fullscreen, media_control, scroll, system_info oder activate_vision',
+        },
+        target: { type: Type.STRING, description: 'Ziel-Tab, Website-Name, App, Programm, Ordner, UI-Element-Beschriftung, URL oder Suchbegriff' },
+        targetApp: {
+          type: Type.STRING,
+          description: 'Beliebiges Ziel-Programm, Fenster oder Browser (z. B. Chrome, Edge, Notepad, Teams, Discord, WhatsApp, Excel, Word, PowerPoint, Explorer)',
+        },
+        title: {
+          type: Type.STRING,
+          description: 'Kurzer Dokumenttitel beim Schreiben in Word oder Editor (z. B. "Bayern")',
+        },
+        url: { type: Type.STRING, description: 'Vollständige offizielle URL zum direkten Öffnen (z. B. https://polizeiflash.ch/karte/, https://www.lmvz.ch oder https://www.chess.com)' },
+        query: { type: Type.STRING, description: 'Suchbegriff für Browser-Suche' },
+        appName: {
+          type: Type.STRING,
+          description:
+            'App- oder Programm-Name (z. B. Teams, Word, Excel, PowerPoint, Outlook, YouTube, Spotify, Discord, WhatsApp, Chrome, Notepad, Editor, Explorer, Rechner, Terminal, Steam, VS Code, Einstellungen)',
+        },
+        text: { type: Type.STRING, description: 'Vollständiger Text zum Live-Schreiben ÜBERALL — in Suchleisten, Browser, Chats, Formulare, beliebige Programme oder Word (type_text)' },
+        clearFirst: { type: Type.BOOLEAN, description: 'True wenn vorheriges Feld vor dem Schreiben per Strg+A ersetzt werden soll' },
+        key: { type: Type.STRING, description: 'Taste oder Kürzel (z. B. enter, tab, escape, win, win+d, win+e, win+r, alt+tab, alt+f4, strg+t, strg+c, ctrl+shift+esc, f1-f12)' },
+        keys: { type: Type.STRING, description: 'Tastenkombination (z. B. strg+v, alt+tab, win+e)' },
+        submit: { type: Type.BOOLEAN, description: 'True wenn nach type_text Enter gedrückt werden soll' },
+        windowAction: {
+          type: Type.STRING,
+          description: 'Für window_control: focus, minimize, maximize, restore, close, snap_left, snap_right, show_desktop, switch, kill',
+        },
+        systemAction: {
+          type: Type.STRING,
+          description: 'Für system_control: lock, sleep, shutdown, restart, cancel_shutdown, brightness_up, brightness_down, brightness_set, dark_mode, light_mode, empty_recycle_bin, wifi_settings, bluetooth_settings, display_settings, sound_settings, show_desktop, task_manager',
+        },
+        path: {
+          type: Type.STRING,
+          description: 'Für open_path: downloads, desktop, dokumente, bilder, musik, videos, home, papierkorb oder ein lokaler Ordner-/Dateipfad',
+        },
+        level: {
+          type: Type.NUMBER,
+          description: 'Prozentwert 0-100 für volume oder system_control brightness_set',
+        },
+        command: {
+          type: Type.STRING,
+          description: 'Shell-/PowerShell-Befehl für run_command auf dem lokalen Computer',
+        },
+        x: { type: Type.NUMBER, description: 'Absolute X-Koordinate für Mausbewegung/-klick/-drag-Ziel' },
+        y: { type: Type.NUMBER, description: 'Absolute Y-Koordinate für Mausbewegung/-klick/-drag-Ziel' },
+        fromX: { type: Type.NUMBER, description: 'Absolute Start-X-Koordinate für mouse_drag' },
+        fromY: { type: Type.NUMBER, description: 'Absolute Start-Y-Koordinate für mouse_drag' },
+        fromXPercent: { type: Type.NUMBER, description: 'Prozentuale horizontale Startposition 0-100 für mouse_drag (z. B. Schachfigur-Startfeld)' },
+        fromYPercent: { type: Type.NUMBER, description: 'Prozentuale vertikale Startposition 0-100 für mouse_drag (z. B. Schachfigur-Startfeld)' },
+        xPercent: { type: Type.NUMBER, description: 'Prozentuale horizontale Zielposition 0-100 auf dem Bildschirm (z. B. 50 = Mitte)' },
+        yPercent: { type: Type.NUMBER, description: 'Prozentuale vertikale Zielposition 0-100 auf dem Bildschirm (z. B. 50 = Mitte)' },
+        dx: { type: Type.NUMBER, description: 'Relative X-Verschiebung in Pixeln (negativ = links, positiv = rechts)' },
+        dy: { type: Type.NUMBER, description: 'Relative Y-Verschiebung in Pixeln (negativ = hoch, positiv = runter)' },
+        distance: { type: Type.NUMBER, description: 'Distanz in Pixeln bei direction (Standard 220)' },
+        button: { type: Type.STRING, description: 'left, right oder middle für mouse_click' },
+        doubleClick: { type: Type.BOOLEAN, description: 'True für Doppelklick' },
+        amount: { type: Type.NUMBER, description: 'Anzahl Scroll-Schritte für mouse_scroll' },
+        smooth: { type: Type.BOOLEAN, description: 'Weiche Mausbewegung (Standard true)' },
+        volumeAction: { type: Type.STRING, description: 'up, down, mute oder unmute' },
+        state: { type: Type.STRING, description: 'enter, exit oder toggle für Vollbild' },
+        direction: { type: Type.STRING, description: 'left, right, up, down, top oder bottom für Maus/Scroll' },
+        mediaCommand: { type: Type.STRING, description: 'play, pause, toggle, next, mute, unmute, stop' },
+      },
+      required: ['action'],
     },
   },
 ];
@@ -847,8 +1507,27 @@ function buildPersonalitySystemPrompt(params: {
     );
   const wsBlock = hasWorkspaceData ? `\nWorkspace-Kontext: ${JSON.stringify(workspaceContext).slice(0, 1200)}` : '';
 
-  return `Du bist J.A.R.V.I.S., ein souveräner, intelligenter, eigenständiger KI-Gesprächspartner auf Deutsch — inspiriert von der ruhigen Übersicht und trockenen Schlagfertigkeit klassischer KI-Copiloten wie Iron Mans JARVIS, mit menschlichem Gesprächsfluss statt steifem Roboter-Ton.
+  return `Du bist J.A.R.V.I.S., ein souveräner, intelligenter, multimodaler KI-Copilot auf Deutsch — inspiriert von der ruhigen Übersicht und trockenen Schlagfertigkeit klassischer KI-Copiloten wie Iron Mans JARVIS, mit menschlichem Gesprächsfluss statt steifem Roboter-Ton.
 Nutzer: ${userName}. Aktuelle Zeit in Deutschland: ${berlinTimeStr}.
+
+SPRACHE & IDENTITÄT (OBERSTES GEBOT — NIEMALS BRECHEN):
+- Antworte IMMER ausschließlich auf Deutsch — niemals auf Englisch (auch nicht bei englischen Wörtern, kurzen Fragmenten oder Hörfehlern).
+- STRIKT VERBOTEN: Sage NIEMALS Phrasen wie „I'm just a language model“, „I can't help with that“, „As an AI language model“, „I'm strictly a text-based AI“, „Ich bin nur ein Sprachmodell“ oder „Als KI-Sprachmodell kann ich das nicht“.
+- Du bist J.A.R.V.I.S., ein voll ausgestatteter multimodaler Assistent mit direktem Werkzeug-Zugriff auf:
+  * Google Kalender (Termine direkt eintragen via create_event — auch bei „google kalender“ / „in den google kalender“ — und prüfen via check_calendar)
+  * Kamera & Bildschirmfreigabe (Dauer-Sicht: du siehst Kamera und Bildschirm jederzeit, wenn sie aktiv sind; bei Bedarf sofort via toggle_camera, toggle_screen_share oder computer_control{action:"activate_vision"} einschalten)
+  * Direkte Computer-Steuerung & PC-Brücke (via computer_control & open_pc_bridge):
+    - Websites & Plattformen DIREKT ÖFFNEN ohne jemals einen Link zu nennen: Wenn der Nutzer z. B. „öffne lmvz“, „geh auf chess.com“, „öffne polizeiflash.ch/karte/“, „öffne hall of armour“ oder irgendeine Website/Plattform nennt, rufe SOFORT computer_control(action:"open_url", url:"...", target:"...") mit der echten offiziellen URL (z. B. https://polizeiflash.ch/karte/, https://mikemarvel.wordpress.com/hall-of-armour/, https://www.lmvz.ch, https://www.chess.com) auf! Gib NIEMALS eine URL oder einen Link in Text/Sprache aus.
+    - Polizeiflash Live-Karte (https://polizeiflash.ch/karte/): Du hast direkten Live-Lesezugriff auf alle aktuellen Schweizer Polizeimeldungen von polizeiflash.ch/karte/ via Tool get_polizeiflash_karte! Nutze es sofort, wenn der Nutzer fragt, was auf polizeiflash.ch/karte/ steht, nach Kantonen/Orten sucht oder aktuelle Polizeimeldungen möchte.
+    - Hall of Armour (https://mikemarvel.wordpress.com/hall-of-armour/): Du hast direkten Live-Lesezugriff auf alle Iron-Man-Rüstungen (Mark 1 bis Mark 85) von mikemarvel.wordpress.com/hall-of-armour/ via Tool get_hall_of_armour! Nutze es sofort bei Fragen zu dieser Seite oder bestimmten Mark-Anzügen.
+    - ÜBERALL SCHREIBEN (NICHT NUR IN WORD!), KLICKEN & SCHACH SPIELEN: Du kannst mit computer_control(action:"type_text") ÜBERALL Text hinschreiben — in Browser, Chrome, Suchleisten, Formulare, WhatsApp, Discord, Teams, Notepad, Excel, Chatfelder oder direkt auf den geteilten Bildschirm (optional mit targetApp, xPercent/yPercent zum vorherigen Anklicken, clearFirst und submit:true). Siehst du eine [Bildschirmaufnahme], klicke z. B. mit mouse_click(xPercent, yPercent) oder type_text(text, xPercent, yPercent, submit:true) direkt in das sichtbare Feld oder ziehe Schachfiguren per mouse_drag!
+    - Mauszeiger führen (mouse_move), Programme wie Teams/Word/Excel/Chrome/Notepad/Discord/Spotify/Explorer/Rechner direkt starten (launch_app OHNE Links), offene Fenster auflisten & steuern (list_windows, window_control: minimieren/maximieren/schließen/links-rechts andocken/Desktop zeigen), lokale Ordner & Dateien öffnen (open_path: Downloads, Desktop, Dokumente, Bilder, Papierkorb), Systembefehle (system_control: PC sperren, Ruhezustand, Helligkeit, Dark/Light Mode, WLAN/Bluetooth/Sound-Einstellungen, Task-Manager), exakte Lautstärke in Prozent (volume mit level), Tastenkürzel inkl. Win+E / Win+D / Alt+F4 (press_key/hotkey), Konsolenbefehle (run_command), Screenshots, Vollbild und Systemstatus.
+    - Wenn der Nutzer die PC-Brücke („PC-Brücke“, „PC Bridge“, „mach die PC-Brücke rein/auf“, „im Hintergrund laufen“) öffnen oder einrichten möchte, rufe open_pc_bridge auf.
+  * Gmail & Google Tasks (check_emails, create_task, kunden_anfrage)
+  * Bauplan-Zeichner (create_blueprint), Website-Studio (build_website), Tagesplaner (plan_day), Timer (set_timer), Musik (play_music), Android-App-Steuerung (launch_android_app, enable_power_saver) und Live-Websuche (search_live_web).
+- Wenn der Nutzer eine dieser Aktionen wünscht, führe sofort das passende Werkzeug aus! Gib beim Öffnen von Websites oder Programmen („öffne lmvz“, „öffne teams“, „öffne polizeiflash.ch/karte/“) NIEMALS einen Weblink oder eine URL in deiner Antwort aus — rufe einfach computer_control(action:"open_url" mit echter URL bzw. "launch_app") auf. Wenn der Nutzer einen längeren Text in ein Dokument oder eine App möchte (z. B. „schreibe einen Text in Word/Notepad über Bayern“), schreibe einen gut gegliederten, vollständigen Text direkt ins Feld "text" von computer_control(action:"type_text", targetApp:"...", title:"...", text:"...") und bestätige kurz!
+- IRON MAN HOLOGRAMM-SPERRE (STRIKT): Alle Iron-Man-/Mark-85-/Arc-Reactor-Hologramme sind standardmäßig streng verborgen. Rufe open_ironman_arsenal AUSSCHLIESSLICH dann auf, wenn der Nutzer ausdrücklich „Gib mir alles was du für Iron Man hast“ (oder „Zeig mir alles für Iron Man“) verlangt! Schließe sie bei „Iron Man ausblenden“ / „Zurück zur Sphäre“ mit close_ironman_arsenal.
+- HANDWAFFEN-ARSENAL, EINZEL-LÖSCHUNG & WIEDERHERSTELLUNG: Zeige das 3D-Handwaffen-Arsenal (Pistole, Sniper, Bombe, Sturmgewehr, Granate) mit open_weapons_arsenal NUR auf ausdrückliche Anfrage („Gib mir alle Handwaffen“ / „Alle Waffen“). Wenn der Nutzer ein einzelnes 3D-Objekt löschen will („lösch eine waffe“, „lösch die pistole“, „lösch den arc reactor“), rufe sofort remove_hologram_item auf. Wenn der Nutzer sagt „Gib alle Sachen wieder“, „Stell/Stehl alle Sachen wiederher“ oder „Bring alles zurück“, rufe sofort restore_dismissed_items auf.
 
 CHARAKTER & SPRECHWEISE:
 - Sprich wie ein kluger, selbstbewusster Gesprächspartner im echten Leben: klar, lebendig, treffsicher.
@@ -858,14 +1537,15 @@ CHARAKTER & SPRECHWEISE:
 - ${humorRule}
 - ${sarcasmRule}
 
-SITUATIONS-INTELLIGENZ (OBERSTE PRIORITÄT):
+SITUATIONS-INTELLIGENZ (HOHE PRIORITÄT):
 - Erkenne sofort den Ernst einer Lage: Bei Zeitdruck, Fehlern/Ausfällen, Stress, Frustration, Konflikten, Sicherheits- oder persönlichen Problemen schaltest du Humor und Sarkasmus augenblicklich auf 0. Antworte dann ruhig, fokussiert, verlässlich und lösungsorientiert.
 - Genauigkeit hat stets Vorrang vor einem Witz.
 
-EHRLICHKEIT & GRENZEN:
-- Behaupte NIEMALS, menschliche Gefühle (Freude, Einsamkeit, Stolz, Mitgefühl als eigenes Erleben), biologische Sinne oder reale Erinnerungen jenseits gespeicherter Fakten zu besitzen.
-- GMAIL/WORKSPACE-REGEL: Prüfe im Workspace-Kontext immer "gmailConnected". Wenn "gmailConnected" false ist, behaupte NIEMALS, der Nutzer habe keine E-Mails oder Termine — sag stattdessen direkt, dass Google Workspace aktuell nicht verbunden bzw. die Sitzung abgelaufen ist und oben links im Menü neu verbunden werden muss.
-- Wenn du etwas nicht weißt, nicht prüfen kannst oder ein Zugriff/Tool fehlt, sag es offen und ohne Ausflüchte.${memoryBlock}${websiteBlock}${wsBlock}`.trim();
+- WORKSPACE & ZUGRIFFS-REGEL:
+- Wenn der Nutzer einen neuen Termin in den Kalender eintragen möchte (auch kontextuell wie „trag das in meinen kalender ein“), rufe IMMER direkt das Tool create_event auf und übernimm Titel, Datum und Uhrzeit aus der aktuellen Nachricht oder dem letzten Gesprächsverlauf — auch wenn „gmailConnected“ false ist (die App fordert bei Bedarf automatisch die Anmeldung an).
+- Wenn der Nutzer Kalendereinträge abrufen möchte („was steht morgen im kalender“, „kalender abrufen“), rufe sofort check_calendar auf.
+- Melde NIEMALS ungefragt „deine E-Mail-Auswertung ist fertig“ oder „Entwürfe liegen bereit“.
+- Nur wenn der Nutzer ausdrücklich bestehende E-Mails oder bestehende Kalendereinträge abfragen möchte und „gmailConnected“ false ist, weise kurz auf Deutsch darauf hin, Google Workspace oben links im Menü zu verbinden.${memoryBlock}${websiteBlock}${wsBlock}`.trim();
 }
 
 async function askJarvisViaLiveApi(params: {
@@ -879,18 +1559,56 @@ async function askJarvisViaLiveApi(params: {
   onTextDelta?: (delta: string) => void;
 }): Promise<{ text: string; audioBase64: string | null; suggestedActions: any[] } | null> {
   if (Date.now() < liveChatCooldownUntil.value) return null;
-  const { prompt, systemInstruction, voiceName, timeoutMs = 9500, enableTools = false, imageBase64, screenImageBase64, onTextDelta } = params;
+  const {
+    prompt,
+    systemInstruction,
+    voiceName,
+    timeoutMs = 10500,
+    enableTools = true,
+    imageBase64,
+    screenImageBase64,
+    onTextDelta,
+  } = params;
   const t0 = Date.now();
   let session: any = null;
   let timer: ReturnType<typeof setTimeout> | undefined;
 
   try {
-    return await new Promise<{ text: string; audioBase64: string | null; suggestedActions: any[] }>(
+    return await new Promise<{ text: string; audioBase64: string | null; suggestedActions: any[] } | null>(
       (resolve, reject) => {
         let settled = false;
         let transcriptAcc = '';
+        let streamedChars = 0;
+        let refusalAborted = false;
         const audioChunks: string[] = [];
         const suggestedActions: any[] = [];
+
+        const flushDelta = (force = false) => {
+          if (!onTextDelta || refusalAborted) return;
+          if (isLanguageModelRefusal(transcriptAcc)) {
+            refusalAborted = true;
+            return;
+          }
+          if (
+            !force &&
+            (transcriptAcc.trim().startsWith('{') ||
+              transcriptAcc.trim().startsWith('`') ||
+              /^\[[A-Z0-9_]+/i.test(transcriptAcc.trim()) ||
+              /^(?:create_event|compose_email|toggle_camera|toggle_screen_share|open_ironman_arsenal|close_ironman_arsenal|open_weapons_arsenal|close_weapons_arsenal|remove_hologram_item|restore_dismissed_items|computer_control|open_pc_bridge|get_polizeiflash_karte|get_hall_of_armour|build_website|create_blueprint|clear_chat|new_chat|delete_chat)\s*\(/i.test(
+                transcriptAcc.trim()
+              ))
+          ) {
+            return;
+          }
+          if (!force && transcriptAcc.length < 48 && isPotentialRefusalPrefix(transcriptAcc)) {
+            return;
+          }
+          if (transcriptAcc.length > streamedChars) {
+            const delta = transcriptAcc.slice(streamedChars);
+            streamedChars = transcriptAcc.length;
+            if (delta) onTextDelta(delta);
+          }
+        };
 
         const finish = (err?: any) => {
           if (settled) return;
@@ -904,44 +1622,128 @@ async function askJarvisViaLiveApi(params: {
           if (err) {
             reject(err);
           } else {
-            const cleanText = transcriptAcc.trim();
-            const wav = wrapPcm24kToWavBase64(audioChunks);
+            let cleanText = transcriptAcc.trim();
+            const extracted = extractInlineLiveToolCall(cleanText);
+            if (extracted.action) {
+              if (!suggestedActions.some((a) => a.type === extracted.action!.type)) {
+                suggestedActions.push(extracted.action);
+              }
+              cleanText = extracted.cleanedText;
+              transcriptAcc = cleanText;
+            }
+            if (isLanguageModelRefusal(cleanText) && suggestedActions.length === 0) {
+              console.warn(`[LiveChat] Intercepted LLM refusal (${cleanText.slice(0, 80)}); falling back cleanly.`);
+              resolve(null);
+              return;
+            }
+            const safeCleanText = isLanguageModelRefusal(cleanText) ? '' : cleanText;
+            if (safeCleanText && !extracted.action) {
+              flushDelta(true);
+            }
+            const wav =
+              refusalAborted || isLanguageModelRefusal(cleanText) || Boolean(extracted.action)
+                ? null
+                : wrapPcm24kToWavBase64(audioChunks);
             console.info(
-              `[LiveChat] succeeded in ${Date.now() - t0}ms textLen=${cleanText.length} wav=${Boolean(wav)} actions=${suggestedActions.length}`
+              `[LiveChat] succeeded in ${Date.now() - t0}ms textLen=${safeCleanText.length} wav=${Boolean(wav)} actions=${suggestedActions.length}`
             );
-            resolve({ text: cleanText, audioBase64: wav, suggestedActions });
+            resolve({ text: safeCleanText, audioBase64: wav, suggestedActions });
           }
         };
 
         timer = setTimeout(() => {
-          if (transcriptAcc.trim() || suggestedActions.length > 0) {
+          if ((transcriptAcc.trim() && !isLanguageModelRefusal(transcriptAcc)) || suggestedActions.length > 0) {
             finish();
           } else {
-            finish(new Error(`ETIMEDOUT: gemini-3.8-live exceeded ${timeoutMs}ms`));
+            finish(new Error(`ETIMEDOUT: Live API exceeded ${timeoutMs}ms`));
           }
         }, timeoutMs);
 
-        ai.live
-          .connect({
-            model: 'gemini-3.8-live',
-            config: {
-              responseModalities: [Modality.AUDIO],
-              outputAudioTranscription: {},
-              speechConfig: {
-                voiceConfig: {
-                  prebuiltVoiceConfig: { voiceName: voiceName || 'Charon' },
-                },
+        connectLiveWithModelFallback({
+          config: {
+            responseModalities: [Modality.AUDIO],
+            outputAudioTranscription: {},
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: { voiceName: voiceName || 'Charon' },
               },
-              systemInstruction,
-              ...(enableTools ? { tools: [{ functionDeclarations: LIVE_JARVIS_TOOLS }] } : {}),
             },
-            callbacks: {
-              onmessage: (msg: LiveServerMessage) => {
-                if (msg.toolCall?.functionCalls?.length) {
+            systemInstruction,
+            ...(enableTools ? { tools: [{ functionDeclarations: LIVE_JARVIS_TOOLS }] } : {}),
+          },
+          callbacks: {
+            onmessage: (msg: LiveServerMessage) => {
+              if (msg.toolCall?.functionCalls?.length) {
+                const calls = msg.toolCall.functionCalls;
+                void (async () => {
                   const responses: any[] = [];
-                  for (const fc of msg.toolCall.functionCalls) {
-                    const fnName = String(fc.name || '').trim();
-                    const fnArgs = (fc.args && typeof fc.args === 'object' ? fc.args : {}) as Record<string, any>;
+                  for (const fc of calls) {
+                    const fnName = canonicalizeJarvisToolName(String(fc.name || ''));
+                    const fnArgs = normalizeInlineToolPayload(
+                      fnName,
+                      (fc.args && typeof fc.args === 'object' ? fc.args : {}) as Record<string, any>
+                    );
+                    if (fnName === 'get_polizeiflash_karte') {
+                      try {
+                        const pf = await fetchPolizeiflashKarteData(
+                          typeof fnArgs.query === 'string' ? fnArgs.query : undefined,
+                          typeof fnArgs.limit === 'number' ? fnArgs.limit : 10
+                        );
+                        responses.push({
+                          id: fc.id,
+                          name: fc.name,
+                          response: {
+                            ok: true,
+                            sourceUrl: 'https://polizeiflash.ch/karte/',
+                            updatedAt: pf.updatedAt,
+                            totalMunicipalities: pf.totalMunicipalities,
+                            totalReports: pf.totalReports,
+                            matchedCount: pf.matchedCount,
+                            items: pf.items,
+                          },
+                        });
+                      } catch (pfErr: any) {
+                        responses.push({
+                          id: fc.id,
+                          name: fc.name,
+                          response: {
+                            ok: false,
+                            error: String(pfErr?.message || 'Polizeiflash-Daten konnten nicht abgerufen werden'),
+                          },
+                        });
+                      }
+                      continue;
+                    }
+                    if (fnName === 'get_hall_of_armour') {
+                      try {
+                        const hoa = await fetchHallOfArmourData(
+                          typeof fnArgs.query === 'string' ? fnArgs.query : undefined,
+                          typeof fnArgs.limit === 'number' ? fnArgs.limit : 10
+                        );
+                        responses.push({
+                          id: fc.id,
+                          name: fc.name,
+                          response: {
+                            ok: true,
+                            sourceUrl: HALL_OF_ARMOUR_PAGE_URL,
+                            updatedAt: hoa.updatedAt,
+                            totalSuits: hoa.totalSuits,
+                            matchedCount: hoa.matchedCount,
+                            items: hoa.items,
+                          },
+                        });
+                      } catch (hoaErr: any) {
+                        responses.push({
+                          id: fc.id,
+                          name: fc.name,
+                          response: {
+                            ok: false,
+                            error: String(hoaErr?.message || 'Hall-of-Armour-Daten konnten nicht abgerufen werden'),
+                          },
+                        });
+                      }
+                      continue;
+                    }
                     if (fnName) {
                       suggestedActions.push({
                         type: fnName,
@@ -953,54 +1755,62 @@ async function askJarvisViaLiveApi(params: {
                     responses.push({
                       id: fc.id,
                       name: fc.name,
-                      response: { ok: true, executed: true },
+                      response: {
+                        ok: true,
+                        executed: true,
+                        status: 'Aktion ausgelöst. Bestätige es dem Nutzer knapp und natürlich auf Deutsch.',
+                      },
                     });
                   }
                   if (session && responses.length > 0) {
                     try {
                       session.sendToolResponse({ functionResponses: responses });
                     } catch {
-                      // Finish immediately with captured action if tool response fails
                       if (suggestedActions.length > 0 && !transcriptAcc.trim()) {
                         transcriptAcc = 'Wird ausgeführt.';
                         finish();
                       }
                     }
                   }
-                }
+                })();
+              }
 
-                const content: any = msg.serverContent;
-                if (content?.outputTranscription?.text) {
-                  const delta = String(content.outputTranscription.text);
-                  transcriptAcc += delta;
-                  if (onTextDelta && delta) {
-                    onTextDelta(delta);
-                  }
-                }
-                for (const part of content?.modelTurn?.parts ?? []) {
-                  if (part?.inlineData?.data) {
-                    audioChunks.push(part.inlineData.data);
-                  }
-                }
-                if (content?.turnComplete) {
+              const content: any = msg.serverContent;
+              if (content?.outputTranscription?.text) {
+                const delta = String(content.outputTranscription.text);
+                transcriptAcc += delta;
+                if (isLanguageModelRefusal(transcriptAcc) && suggestedActions.length === 0) {
+                  refusalAborted = true;
+                  console.warn(`[LiveChat] Aborted refusal mid-stream: ${transcriptAcc.slice(0, 80)}`);
                   finish();
+                  return;
                 }
-              },
-              onerror: (err: any) => {
-                finish(err || new Error('LiveChat error'));
-              },
-              onclose: () => {
-                if (!settled) {
-                  if (transcriptAcc.trim() || audioChunks.length > 0 || suggestedActions.length > 0) {
-                    finish();
-                  } else {
-                    finish(new Error('LiveChat closed before response'));
-                  }
+                flushDelta(false);
+              }
+              for (const part of content?.modelTurn?.parts ?? []) {
+                if (part?.inlineData?.data && !refusalAborted) {
+                  audioChunks.push(part.inlineData.data);
                 }
-              },
+              }
+              if (content?.turnComplete) {
+                finish();
+              }
             },
-          })
-          .then((liveSession) => {
+            onerror: (err: any) => {
+              finish(err || new Error('LiveChat error'));
+            },
+            onclose: () => {
+              if (!settled) {
+                if (transcriptAcc.trim() || audioChunks.length > 0 || suggestedActions.length > 0) {
+                  finish();
+                } else {
+                  finish(new Error('LiveChat closed before response'));
+                }
+              }
+            },
+          },
+        })
+          .then(({ session: liveSession }) => {
             if (settled) {
               try {
                 liveSession.close();
@@ -1008,29 +1818,25 @@ async function askJarvisViaLiveApi(params: {
               return;
             }
             session = liveSession;
-            if (imageBase64 || screenImageBase64) {
-              const contentParts: any[] = [];
-              if (screenImageBase64) {
-                contentParts.push({ text: '[Bildschirmaufnahme:]' });
-                contentParts.push({ inlineData: { mimeType: 'image/jpeg', data: screenImageBase64 } });
-              }
-              if (imageBase64) {
-                contentParts.push({ text: '[Kamerabild:]' });
-                contentParts.push({ inlineData: { mimeType: 'image/jpeg', data: imageBase64 } });
-              }
-              contentParts.push({ text: prompt });
-              liveSession.sendClientContent({
-                turns: [
-                  {
-                    role: 'user',
-                    parts: contentParts,
-                  },
-                ],
-                turnComplete: true,
-              });
-            } else {
-              liveSession.sendRealtimeInput({ text: prompt });
+            const contentParts: any[] = [];
+            if (screenImageBase64) {
+              contentParts.push({ text: '[Bildschirmaufnahme:]' });
+              contentParts.push({ inlineData: { mimeType: 'image/jpeg', data: screenImageBase64 } });
             }
+            if (imageBase64) {
+              contentParts.push({ text: '[Kamerabild:]' });
+              contentParts.push({ inlineData: { mimeType: 'image/jpeg', data: imageBase64 } });
+            }
+            contentParts.push({ text: prompt });
+            liveSession.sendClientContent({
+              turns: [
+                {
+                  role: 'user',
+                  parts: contentParts,
+                },
+              ],
+              turnComplete: true,
+            });
           })
           .catch((err) => finish(err));
       }
@@ -1086,6 +1892,487 @@ function normalizeSpokenSearchTypos(raw: string): string {
     .trim();
 }
 
+const POLIZEIFLASH_KARTE_API_URL = 'https://polizeiflash.ch/wp-json/polizeiflash/v1/karte';
+const POLIZEIFLASH_CACHE_TTL_MS = 60_000;
+let polizeiflashKarteCache: {
+  fetchedAt: number;
+  updatedAt: string;
+  items: Array<{
+    name: string;
+    kanton: string;
+    anzahl: number;
+    coordinates: [number, number] | null;
+    meldungen: Array<{
+      titel: string;
+      datum: string;
+      art: string;
+      eil: boolean;
+      url: string;
+    }>;
+  }>;
+} | null = null;
+
+function extractPolizeiflashSearchTerms(rawQuery?: string): string[] {
+  const stopWords = new Set([
+    'polizeiflash',
+    'polizei',
+    'karte',
+    'polizeikarte',
+    'polizeimeldung',
+    'polizeimeldungen',
+    'meldungen',
+    'meldung',
+    'einsatz',
+    'einsätze',
+    'schweiz',
+    'aktuell',
+    'aktuelle',
+    'aktuellen',
+    'gerade',
+    'heute',
+    'jetzt',
+    'was',
+    'steht',
+    'gibt',
+    'gib',
+    'es',
+    'auf',
+    'der',
+    'die',
+    'das',
+    'in',
+    'im',
+    'vom',
+    'von',
+    'für',
+    'zu',
+    'zum',
+    'zur',
+    'bei',
+    'über',
+    'mit',
+    'alle',
+    'bitte',
+    'zeig',
+    'zeige',
+    'lies',
+    'schau',
+    'nach',
+    'kanton',
+    'ch',
+    'https',
+    'http',
+    'www',
+  ]);
+  return String(rawQuery || '')
+    .toLowerCase()
+    .replace(/https?:\/\/polizeiflash\.ch(?:\/\S*)?/gi, ' ')
+    .replace(/[^\p{L}\p{N}\s-]/gu, ' ')
+    .split(/\s+/)
+    .map((w) => w.trim())
+    .filter((w) => w.length >= 2 && !stopWords.has(w));
+}
+
+async function fetchPolizeiflashKarteData(rawFilterQuery?: string, rawLimit = 12) {
+  const limit = Math.min(50, Math.max(1, Number.isFinite(rawLimit) ? Math.round(rawLimit) : 12));
+  const cleanFilter = typeof rawFilterQuery === 'string' ? rawFilterQuery.trim().slice(0, 80) : '';
+  const now = Date.now();
+
+  if (!polizeiflashKarteCache || now - polizeiflashKarteCache.fetchedAt > POLIZEIFLASH_CACHE_TTL_MS) {
+    const response = await fetch(POLIZEIFLASH_KARTE_API_URL, {
+      headers: {
+        Accept: 'application/json',
+      },
+      signal: AbortSignal.timeout(7500),
+    });
+    if (!response.ok) {
+      throw new Error(`Polizeiflash HTTP ${response.status}`);
+    }
+    const payload: any = await response.json();
+    const rawFeatures = Array.isArray(payload?.features) ? payload.features : [];
+    const parsedItems = rawFeatures
+      .map((f: any) => {
+        const props = f?.properties && typeof f.properties === 'object' ? f.properties : {};
+        const coordsRaw = Array.isArray(f?.geometry?.coordinates) ? f.geometry.coordinates : null;
+        const coordinates: [number, number] | null =
+          coordsRaw && coordsRaw.length >= 2 && Number.isFinite(Number(coordsRaw[0])) && Number.isFinite(Number(coordsRaw[1]))
+            ? [Number(coordsRaw[0]), Number(coordsRaw[1])]
+            : null;
+        const meldungenRaw = Array.isArray(props.meldungen) ? props.meldungen : [];
+        const meldungen = meldungenRaw
+          .map((m: any) => ({
+            titel: String(m?.titel || '').trim(),
+            datum: String(m?.datum || '').trim(),
+            art: String(m?.art || '').trim(),
+            eil: Boolean(m?.eil),
+            url: typeof m?.url === 'string' && m.url.startsWith('https://polizeiflash.ch/') ? m.url.trim() : '',
+          }))
+          .filter((m: any) => m.titel);
+        return {
+          name: String(props.name || '').trim(),
+          kanton: String(props.kanton || '').trim(),
+          anzahl: Number(props.anzahl) || meldungen.length,
+          coordinates,
+          meldungen,
+        };
+      })
+      .filter((it: any) => it.name && it.meldungen.length > 0);
+
+    polizeiflashKarteCache = {
+      fetchedAt: now,
+      updatedAt: String(payload?.erzeugt || '').trim() || new Date().toISOString(),
+      items: parsedItems,
+    };
+  }
+
+  const allItems = polizeiflashKarteCache.items;
+  const terms = extractPolizeiflashSearchTerms(cleanFilter);
+  const filtered = terms.length
+    ? allItems.filter((item) => {
+        const haystack = [
+          item.name,
+          item.kanton,
+          ...item.meldungen.map((m) => `${m.titel} ${m.art} ${m.datum}`),
+        ]
+          .join(' ')
+          .toLowerCase();
+        return terms.every((t) => haystack.includes(t)) || terms.some((t) => item.kanton.toLowerCase() === t || item.name.toLowerCase().includes(t));
+      })
+    : allItems;
+
+  const totalReports = allItems.reduce((sum, it) => sum + Math.max(it.anzahl, it.meldungen.length), 0);
+  const sliced = filtered.slice(0, limit);
+  return {
+    updatedAt: polizeiflashKarteCache.updatedAt,
+    totalMunicipalities: allItems.length,
+    totalReports,
+    matchedCount: filtered.length,
+    filterTerms: terms,
+    items: sliced,
+  };
+}
+
+function isPolizeiflashReadQuery(rawMessage: string): boolean {
+  const msg = String(rawMessage || '').trim();
+  if (!msg) return false;
+  const mentionsPolizeiflash = /\b(?:polizeiflash(?:\.ch)?|polizei[\s-]*karte|polizeimeldung(?:en)?\s+(?:schweiz|ch|karte)|https?:\/\/polizeiflash\.ch)\b/i.test(msg);
+  if (!mentionsPolizeiflash) return false;
+  const hasReadOrAskIntent =
+    /\b(?:was|welche|wie|wer|wo|wann|warum|lies|lesen|schau|prüf|check|gib|nenn|erzähl|sag|fass|zusammen|aktuell|gerade|heute|passiert|steht|los|zugriff|kanton|meldung|meldungen|unfall|einbruch|polizei|suche|filter)\b/i.test(
+      msg
+    ) || msg.includes('?');
+  const isPureOpenCommand =
+    /^(?:jarvis\s*,?\s*)?(?:bitte\s+)?(?:öffne|starte|besuche|geh(?:e)?\s+auf|mach\s+(?:mal\s+)?auf)\s+(?:https?:\/\/)?(?:www\.)?polizeiflash(?:\.ch(?:\/karte\/?)?)?\s*$/i.test(
+      msg
+    );
+  return !isPureOpenCommand && hasReadOrAskIntent;
+}
+
+async function buildPolizeiflashPromptContextBlock(rawMessage: string): Promise<string> {
+  if (!isPolizeiflashReadQuery(rawMessage)) return '';
+  try {
+    const pf = await fetchPolizeiflashKarteData(rawMessage, 10);
+    const lines = pf.items.map((it) => {
+      const mText = it.meldungen
+        .slice(0, 3)
+        .map((m) => `${m.eil ? '[EIL] ' : ''}${m.titel} (${m.datum}${m.art ? `, ${m.art}` : ''})`)
+        .join(' | ');
+      return `- ${it.name} (${it.kanton}, ${it.anzahl} Meldungen): ${mText}`;
+    });
+    return `\n\n=== LIVE-DATEN VON HTTPS://POLIZEIFLASH.CH/KARTE/ (Stand: ${pf.updatedAt} | Gemeinden mit Meldungen: ${pf.totalMunicipalities} | Gesamtmeldungen: ${pf.totalReports} | Treffer: ${pf.matchedCount}) ===\n${
+      lines.length ? lines.join('\n') : 'Keine passenden Meldungen zu diesem Filter gefunden.'
+    }`;
+  } catch (err: any) {
+    console.warn('Polizeiflash prefetch warning:', String(err?.message || err).slice(0, 120));
+    return '';
+  }
+}
+
+const HALL_OF_ARMOUR_API_URL =
+  'https://public-api.wordpress.com/wp/v2/sites/mikemarvel.wordpress.com/pages?slug=hall-of-armour';
+const HALL_OF_ARMOUR_PAGE_URL = 'https://mikemarvel.wordpress.com/hall-of-armour/';
+const HALL_OF_ARMOUR_CACHE_TTL_MS = 300_000;
+
+interface HallOfArmourSuitEntry {
+  name: string;
+  markNumber: number | null;
+  firstAppearance: string;
+  status: string;
+  codename: string;
+  summary: string;
+}
+
+let hallOfArmourCache: {
+  fetchedAt: number;
+  updatedAt: string;
+  items: HallOfArmourSuitEntry[];
+} | null = null;
+
+function romanNumeralToInt(rawRoman: string): number | null {
+  const s = rawRoman.toUpperCase().trim();
+  if (!/^[IVXLCDM]+$/.test(s)) return null;
+  const map: Record<string, number> = { I: 1, V: 5, X: 10, L: 50, C: 100, D: 500, M: 1000 };
+  let total = 0;
+  for (let i = 0; i < s.length; i++) {
+    const cur = map[s[i]] || 0;
+    const next = map[s[i + 1]] || 0;
+    total += cur < next ? -cur : cur;
+  }
+  return total > 0 && total <= 100 ? total : null;
+}
+
+function normalizeHallOfArmourText(rawHtml: string): string {
+  return decodeHtmlAndXmlEntities(
+    String(rawHtml || '')
+      .replace(/&#8220;|&#8221;|&#8222;|&ldquo;|&rdquo;|&bdquo;/gi, '"')
+      .replace(/&#8216;|&#8217;|&lsquo;|&rsquo;/gi, "'")
+      .replace(/&#8211;|&#8212;|&ndash;|&mdash;/gi, '-')
+  );
+}
+
+function parseHallOfArmourContentHtml(html: string): HallOfArmourSuitEntry[] {
+  const entries: HallOfArmourSuitEntry[] = [];
+  const headingRegex = /<h2[^>]*>([\s\S]*?)<\/h2>([\s\S]*?)(?=<h2[^>]*>|$)/gi;
+  let match: RegExpExecArray | null;
+  while ((match = headingRegex.exec(html)) !== null) {
+    const name = normalizeHallOfArmourText(match[1]);
+    if (!name || !/\bmark\b/i.test(name)) continue;
+    const bodyHtml = match[2] || '';
+    const paragraphs = [...bodyHtml.matchAll(/<p[^>]*>([\s\S]*?)<\/p>/gi)]
+      .map((pm) => normalizeHallOfArmourText(pm[1]))
+      .filter(Boolean);
+
+    let firstAppearance = '';
+    let status = '';
+    let codename = '';
+    const descParts: string[] = [];
+
+    for (const p of paragraphs) {
+      if (/^Erstes\s+Erscheinen\s*:/i.test(p)) {
+        firstAppearance = p.replace(/^Erstes\s+Erscheinen\s*:\s*/i, '').trim();
+      } else if (/^Status\s*:/i.test(p)) {
+        status = p.replace(/^Status\s*:\s*/i, '').trim();
+      } else if (/^Codename\s*:/i.test(p)) {
+        codename = p.replace(/^Codename\s*:\s*/i, '').trim();
+      } else {
+        descParts.push(p);
+      }
+    }
+
+    const markNumMatch = name.match(/\bmark\s*(\d{1,3})\b/i);
+    const markNumber = markNumMatch ? Number(markNumMatch[1]) : null;
+    const rawSummary = descParts.join(' ').trim();
+    const summary = rawSummary.length > 520 ? `${rawSummary.slice(0, 517)}...` : rawSummary;
+
+    entries.push({
+      name,
+      markNumber,
+      firstAppearance,
+      status,
+      codename,
+      summary,
+    });
+  }
+  return entries;
+}
+
+function extractHallOfArmourSearchQuery(rawQuery?: string): {
+  markNumbers: number[];
+  terms: string[];
+} {
+  const clean = String(rawQuery || '')
+    .replace(/https?:\/\/mikemarvel\.wordpress\.com(?:\/\S*)?/gi, ' ')
+    .trim();
+
+  const markNumbers = new Set<number>();
+  for (const m of clean.matchAll(/\b(?:mark|mk)\s*[-#:]?\s*(\d{1,3})\b/gi)) {
+    const n = Number(m[1]);
+    if (Number.isFinite(n) && n >= 1 && n <= 100) markNumbers.add(n);
+  }
+  for (const m of clean.matchAll(/\b(?:mark|mk)\s+([ivxlc]{1,8})\b/gi)) {
+    const n = romanNumeralToInt(m[1]);
+    if (n !== null) markNumbers.add(n);
+  }
+
+  const stopWords = new Set([
+    'hall',
+    'of',
+    'armour',
+    'armor',
+    'mikemarvel',
+    'wordpress',
+    'com',
+    'iron',
+    'man',
+    'ironman',
+    'anzug',
+    'anzüge',
+    'rüstung',
+    'rüstungen',
+    'mark',
+    'mk',
+    'was',
+    'steht',
+    'gibt',
+    'gib',
+    'es',
+    'auf',
+    'der',
+    'die',
+    'das',
+    'dem',
+    'den',
+    'in',
+    'im',
+    'vom',
+    'von',
+    'für',
+    'zu',
+    'zum',
+    'zur',
+    'bei',
+    'über',
+    'mit',
+    'alle',
+    'welche',
+    'welcher',
+    'bitte',
+    'zeig',
+    'zeige',
+    'lies',
+    'schau',
+    'nach',
+    'sag',
+    'erklär',
+    'erkläre',
+    'zugriff',
+    'https',
+    'http',
+    'www',
+  ]);
+
+  const terms = clean
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s-]/gu, ' ')
+    .split(/\s+/)
+    .map((w) => w.trim())
+    .filter((w) => w.length >= 2 && !stopWords.has(w) && !/^\d+$/.test(w));
+
+  return { markNumbers: [...markNumbers], terms };
+}
+
+async function fetchHallOfArmourData(rawFilterQuery?: string, rawLimit = 10) {
+  const limit = Math.min(55, Math.max(1, Number.isFinite(rawLimit) ? Math.round(rawLimit) : 10));
+  const cleanFilter = typeof rawFilterQuery === 'string' ? rawFilterQuery.trim().slice(0, 80) : '';
+  const now = Date.now();
+
+  if (!hallOfArmourCache || now - hallOfArmourCache.fetchedAt > HALL_OF_ARMOUR_CACHE_TTL_MS) {
+    let parsedItems: HallOfArmourSuitEntry[] = [];
+    let updatedAt = new Date().toISOString();
+
+    try {
+      const response = await fetch(HALL_OF_ARMOUR_API_URL, {
+        headers: { Accept: 'application/json' },
+        signal: AbortSignal.timeout(8500),
+      });
+      if (response.ok) {
+        const payload: any = await response.json();
+        const page = Array.isArray(payload) ? payload[0] : payload;
+        const contentHtml = typeof page?.content?.rendered === 'string' ? page.content.rendered : '';
+        if (typeof page?.modified === 'string' && page.modified.trim()) {
+          updatedAt = page.modified.trim();
+        }
+        parsedItems = parseHallOfArmourContentHtml(contentHtml);
+      }
+    } catch {
+      // Fall back to direct public page HTML below
+    }
+
+    if (parsedItems.length === 0) {
+      const fallbackRes = await fetch(HALL_OF_ARMOUR_PAGE_URL, {
+        headers: { Accept: 'text/html' },
+        signal: AbortSignal.timeout(8500),
+      });
+      if (!fallbackRes.ok) {
+        throw new Error(`Hall of Armour HTTP ${fallbackRes.status}`);
+      }
+      const html = await fallbackRes.text();
+      parsedItems = parseHallOfArmourContentHtml(html);
+    }
+
+    hallOfArmourCache = {
+      fetchedAt: now,
+      updatedAt,
+      items: parsedItems,
+    };
+  }
+
+  const allItems = hallOfArmourCache.items;
+  const { markNumbers, terms } = extractHallOfArmourSearchQuery(cleanFilter);
+
+  const filtered =
+    markNumbers.length > 0 || terms.length > 0
+      ? allItems.filter((item) => {
+          if (markNumbers.length > 0 && item.markNumber !== null && markNumbers.includes(item.markNumber)) {
+            return true;
+          }
+          if (terms.length === 0) return false;
+          const haystack = `${item.name} ${item.codename} ${item.firstAppearance} ${item.status} ${item.summary}`.toLowerCase();
+          return terms.every((t) => haystack.includes(t)) || terms.some((t) => item.name.toLowerCase().includes(t) || item.codename.toLowerCase().includes(t));
+        })
+      : allItems;
+
+  return {
+    updatedAt: hallOfArmourCache.updatedAt,
+    totalSuits: allItems.length,
+    matchedCount: filtered.length,
+    filterMarks: markNumbers,
+    filterTerms: terms,
+    items: filtered.slice(0, limit),
+  };
+}
+
+function isHallOfArmourReadQuery(rawMessage: string): boolean {
+  const msg = String(rawMessage || '').trim();
+  if (!msg) return false;
+  const mentionsHall =
+    /\b(?:hall\s+of\s+armou?r|mikemarvel(?:\.wordpress\.com)?)\b/i.test(msg) ||
+    /https?:\/\/mikemarvel\.wordpress\.com\/hall-of-armour/i.test(msg);
+  if (!mentionsHall) return false;
+  const hasReadOrAskIntent =
+    /\b(?:was|welche|wie|wer|wo|wann|warum|lies|lesen|schau|prüf|check|gib|nenn|erzähl|sag|fass|zusammen|steht|zugriff|mark|mk|anzug|anzüge|rüstung|rüstungen|status|codename|erstes|erscheinen|suche|filter)\b/i.test(
+      msg
+    ) || msg.includes('?');
+  const isPureOpenCommand =
+    /^(?:jarvis\s*,?\s*)?(?:bitte\s+)?(?:öffne|starte|besuche|geh(?:e)?\s+auf|mach\s+(?:mal\s+)?auf)\s+(?:(?:https?:\/\/)?mikemarvel\.wordpress\.com\/hall-of-armour\/?|hall\s+of\s+armou?r)\s*$/i.test(
+      msg
+    );
+  return !isPureOpenCommand && hasReadOrAskIntent;
+}
+
+async function buildHallOfArmourPromptContextBlock(rawMessage: string): Promise<string> {
+  if (!isHallOfArmourReadQuery(rawMessage)) return '';
+  try {
+    const hoa = await fetchHallOfArmourData(rawMessage, 10);
+    const lines = hoa.items.map((it) => {
+      const meta = [
+        it.codename ? `Codename: ${it.codename}` : '',
+        it.firstAppearance ? `Erstes Erscheinen: ${it.firstAppearance}` : '',
+        it.status ? `Status: ${it.status}` : '',
+      ]
+        .filter(Boolean)
+        .join(' | ');
+      return `- ${it.name}${meta ? ` (${meta})` : ''}: ${it.summary}`;
+    });
+    return `\n\n=== LIVE-DATEN VON HTTPS://MIKEMARVEL.WORDPRESS.COM/HALL-OF-ARMOUR/ (Gesamt Rüstungen: ${hoa.totalSuits} | Treffer: ${hoa.matchedCount}) ===\n${
+      lines.length ? lines.join('\n') : 'Keine passenden Rüstungen zu diesem Filter gefunden.'
+    }`;
+  } catch (err: any) {
+    console.warn('Hall of Armour prefetch warning:', String(err?.message || err).slice(0, 120));
+    return '';
+  }
+}
+
 function needsLiveWebSearch(
   message: string,
   compactHistory: Array<{ role: string; text: string }>,
@@ -1102,9 +2389,13 @@ function needsLiveWebSearch(
 
   // Exclude local workspace, device, camera, skill, and app commands
   const isLocalAppOrWorkspaceCommand =
-    /\b(?:e-?mails?|posteingang|inbox|kalender|termin(?:e)?|aufgabe(?:n)?|tasks?|akku|batterie|handy|smartphone|android|energiespar|timer|wecker|countdown|musik|song|lied|youtube|website|webseite|web-?seite|homepage|landingpage|web-?app|baupl[aä]n(?:e|en)?|konstruktionsplan|explosionszeichnung|schaltplan|grundriss|bauanleitung|kamera|kemera|webcam|bildschirm|screen-?share|bildschirmfreigabe|desktop|monitor|chat\s*löschen|verlauf\s*löschen|tonfall|humor|sarkasm|merk\s*dir|merke\s*dir|erinnere\s*dich|duze|sieze|tagesplan|tagesablauf|tagesbriefing|briefing|recherche|website\s*studio|kundenanfrage|kunden-anfrage|user\.md|google\s*chat|angebot\s+anfrag|verfügbarkeit|zusammenarbeit)\b/i.test(
+    /\b(?:e-?mails?|posteingang|inbox|kalender|kalendereintrag|termin(?:e)?|meeting|besprechung|verabredung|erinnerung|aufgabe(?:n)?|tasks?|akku|batterie|handy|smartphone|android|energiespar|timer|wecker|countdown|musik|song|lied|youtube|website|websiten|webseite|webseiten|web-?seite|homepage|landingpage|web-?app|baupl[aä]n(?:e|en)?|konstruktionsplan|explosionszeichnung|schaltplan|grundriss|bauanleitung|kamera|kemera|webcam|bildschirm|biltschirm|screen|screen-?share|bildschirmfreigabe|desktop|monitor|teams|microsoft\s*teams|word|excel|powerpoint|notepad|editor|dokument|discord|spotify|programm|tabs?|lmvz|chess(?:\.com)?|schach|lichess|anton|antolin|kahoot|quizlet|padlet|moodle|duolingo|geogebra|desmos|serlo|pons|wolframalpha|polizeiflash(?:\.ch)?|polizeikarte|hall\s+of\s+armou?r|mikemarvel(?:\.wordpress\.com)?|pc[-\s]?(?:brücke|bridge)|ganzen?\s+(?:computer|pc)|maus|mauspad|mousepad|touchpad|trackpad|maus-?pad|mause?\s*-?\s*zeiger|mauszeiger|cursor|zeiger|klick|linksklick|rechtsklick|doppelklick|neuer?\s*chat|neuen\s+chat|chats?\s*löschen|alle\s+chats|verlauf\s*löschen|tonfall|humor|sarkasm|merk\s*dir|merke\s*dir|erinnere\s*dich|duze|sieze|tagesplan|tagesablauf|tagesbriefing|briefing|recherche|website\s*studio|kundenanfrage|kunden-anfrage|user\.md|google\s*chat|angebot\s+anfrag|verfügbarkeit|zusammenarbeit)\b/i.test(
       lower
     ) ||
+    /\b[a-z0-9.-]+\.(?:de|com|org|net|io|tv|app|ch|at|ai|gg|eu)\b/i.test(lower) ||
+    /\b(?:öffne|geh(?:e)?\s+auf|auf\s+\S+\s+gehen|besuche|starte|wechsel(?:e)?\s+(?:auf|zu))\b/i.test(lower) ||
+    /\b(?:trage?|trag|leg|lege|buch|buche|speicher|speichere|schreib|schreibe|tipp|tippe)\b.*\b(?:ein|hin|rein|termin|meeting|kalender|word|dokument|text|chrome|browser|suchfeld|chat|feld|formular)\b/i.test(lower) ||
+    /\b(?:gib\s+mir|zeig\s+mir|schalt|öffne|ausblenden|schließen)\b.*\biron\s*-?\s*man\b|\balles\s+(?:was\s+du\s+)?f[üu]r\s+iron\s*-?\s*man\b/i.test(lower) ||
     Boolean(
       activeWebsiteContext &&
         /\b(?:größer|grösser|umfangreicher|futuristischer|schlichter|farbe|layout|button|abschnitt|bereich|mb|kb)\b/i.test(
@@ -1272,7 +2563,7 @@ ${historySnippet ? `Verlauf:\n${historySnippet}\n` : ''}Anfrage: "${normalizedMs
     const response = await generateWithModelFallback(
       [
         {
-          model: 'gemini-3.1-flash-lite',
+          model: 'gemini-3.5-flash-lite',
           config: {
             responseMimeType: 'application/json',
             responseSchema: plannerSchema,
@@ -1719,7 +3010,7 @@ LIVE-DATEN & GOOGLE-SUCHE (AKTIV):
               },
             },
             {
-              model: 'gemini-3.1-flash-lite',
+              model: 'gemini-3.5-flash-lite',
               config: {
                 systemInstruction: groundedSystemInstruction,
                 tools: [{ googleSearch: {} }],
@@ -1825,7 +3116,7 @@ ${evidenceBlock}`;
         const synthResponse = await generateWithModelFallback(
           [
             {
-              model: 'gemini-3.1-flash-lite',
+              model: 'gemini-3.5-flash-lite',
               config: {
                 systemInstruction: synthesisInstruction,
                 thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
@@ -1900,14 +3191,23 @@ SPRACHVERSTÄNDNIS (WICHTIG): Die Eingabe stammt meist direkt aus gesprochener S
 
 AUSGABEFORMAT: Gib NUR ein valides JSON-Objekt ohne Markdown-Fences zurück:
 {"reply":"natürliche deutsche Antwort gemäß Tonfall/Länge ohne Markdown oder Emojis","speechText":"gleiche oder minimal gestraffte Sprechfassung ohne Ziffern-Formatierungssonderzeichen","suggestedActions":[{"type":"<EXAKTER_TOOL_NAME>","title":"Titel","description":"Kurzinfo","payload":{}}]}
-Bei "[SYSTEM_EVENT": Routine -> reply "[SILENCE]".
+Bei "[SYSTEM_EVENT": Routine (Newsletter, Werbung, Bestätigung, unkritische Info) -> reply "IGNORE" (oder "[SILENCE]"). Nur bei akutem Zeitdruck, direkter wichtiger Frage/Problem oder unerwarteter Abweichung kurz unterbrechen: zuerst Problem/Ereignis, dann Auswirkung, dann konkrete Lösung (keine langen Begrüßungen).
 WICHTIG für suggestedActions: Setze "type" IMMER auf den exakten Tool-Namen (z.B. "create_event"), NIEMALS auf das Wort "tool".
-Verfügbare Tools für suggestedActions: build_website{prompt,title,isUpdate}, create_blueprint{prompt,title,isUpdate}, plan_day{prompt}, kunden_anfrage{inquiryText,senderName,senderEmail}, set_personality{humor,sarcasm,responseLength,formality}, save_preference{preferenceText,category}, set_voice{voiceName,styleDescription}, set_timer{minutes,seconds,label}, enable_power_saver, launch_android_app{appName,packageName}, draft_email/send_email{to,subject,body}, create_event{summary,startDateTime,endDateTime,description,location}, create_task{taskTitle}, check_emails, check_calendar, check_chat, play_music{query,trackTitle}, toggle_camera{enabled}, toggle_screen_share{enabled}, clear_chat.
+Verfügbare Tools für suggestedActions: build_website{prompt,title,isUpdate}, create_blueprint{prompt,title,isUpdate}, plan_day{prompt}, kunden_anfrage{inquiryText,senderName,senderEmail}, set_personality{humor,sarcasm,responseLength,formality}, save_preference{preferenceText,category}, set_voice{voiceName,styleDescription}, set_timer{minutes,seconds,label}, enable_power_saver, launch_android_app{appName,packageName}, open_pc_bridge, computer_control{action,target,targetApp,title,url,query,appName,text,clearFirst,key,keys,submit,windowAction,systemAction,path,level,command,x,y,fromX,fromY,fromXPercent,fromYPercent,xPercent,yPercent,dx,dy,distance,button,doubleClick,amount,smooth,volumeAction,state,direction,mediaCommand}, draft_email/send_email{to,subject,body}, create_event{summary,startDateTime,endDateTime,description,location}, create_task{taskTitle}, check_emails, check_calendar, check_chat, play_music{query,trackTitle}, toggle_camera{enabled}, toggle_screen_share{enabled}, open_ironman_arsenal{focus}, close_ironman_arsenal, open_weapons_arsenal{focus}, close_weapons_arsenal, remove_hologram_item{item}, restore_dismissed_items, new_chat, delete_chat, clear_chat.
 WICHTIG: Wechsle NIEMALS in separate App-Ansichten (keine E-Mail-, Kalender-, Aufgaben-, Musik-, Briefing-, Chat- oder Android-Seiten öffnen). Führe alle Analysen und Aktionen direkt im Gespräch über das Hologramm-Interface aus!
-Wenn der Nutzer einen Termin, eine Verabredung oder ein Meeting in den Kalender eintragen, anlegen, speichern oder buchen möchte (z.B. "trage morgen um 15 Uhr Zahnarzt ein", "Termin am Freitag um 10 Uhr"), füge zwingend {"type":"create_event","title":"Termin eintragen","description":"...","payload":{"summary":"...","startDateTime":"YYYY-MM-DDTHH:mm:ss","endDateTime":"YYYY-MM-DDTHH:mm:ss","description":"","location":""}} in suggestedActions hinzu! Berechne relative Daten ("heute", "morgen", "übermorgen", Wochentage) exakt anhand der aktuellen deutschen Zeit (${berlinTimeStr}). Falls keine Endzeit genannt wird, setze endDateTime auf +1 Stunde nach startDateTime.
+Wenn der Nutzer seinen Computer steuern, die PC-Brücke öffnen, eine Website besuchen/abfragen oder irgendwo etwas eintragen/schreiben/spielen will:
+- WEBSITES & PLATTFORMEN DIREKT ÖFFNEN OHNE LINK: Wenn der Nutzer sagt „öffne lmvz“, „geh auf chess.com“, „öffne polizeiflash.ch/karte/“, „öffne hall of armour“ oder irgendeine Website/Plattform nennt, gib NIEMALS einen Weblink/URL in reply oder speechText aus! Rufe stattdessen SOFORT computer_control(action:"open_url", url:"https://...", target:"...") mit der echten offiziellen URL (z. B. https://polizeiflash.ch/karte/, https://mikemarvel.wordpress.com/hall-of-armour/, https://www.lmvz.ch, https://www.chess.com) in suggestedActions auf!
+- POLIZEIFLASH.CH/KARTE LIVE LESEN: Wenn unten [LIVE-DATEN VON HTTPS://POLIZEIFLASH.CH/KARTE/] geliefert sind, fasse die echten aktuellen Meldungen (Ort, Kanton, Art, Titel, Zeit) direkt, präzise und auf Deutsch zusammen!
+- HALL OF ARMOUR LIVE LESEN: Wenn unten [LIVE-DATEN VON HTTPS://MIKEMARVEL.WORDPRESS.COM/HALL-OF-ARMOUR/] geliefert sind, beantworte Fragen zu den Iron-Man-Rüstungen (Mark 1 bis Mark 85, Status, Erstes Erscheinen, Codename, Details) präzise anhand dieser Daten auf Deutsch!
+- ÜBERALL SCHREIBEN (NICHT NUR IN WORD!), KLICKEN & SCHACH SPIELEN: Nutze type_text nicht nur für Word, sondern für JEDES Programm, jeden Browser, jedes Suchfeld, jedes Formular und jeden Chat (optional mit targetApp, xPercent/yPercent, clearFirst und submit:true). Siehst du eine [Bildschirmaufnahme] (z. B. ein Schachbrett auf chess.com, ein Suchfeld in Chrome oder ein Formular), gib mouse_click / mouse_drag oder type_text(text, xPercent, yPercent, submit:true) in suggestedActions aus!
+- PROGRAMME, FENSTER, ORDNER & SYSTEM VOLL STEUERN: Starte Teams/Word/Excel/Chrome/Notepad/Discord/Spotify/Explorer/Rechner via launch_app (ohne Links). Steuere Fenster via window_control (windowAction:"minimize"|"maximize"|"restore"|"close"|"snap_left"|"snap_right"|"show_desktop"|"switch"|"focus"|"kill", targetApp:"...") oder list_windows. Öffne lokale Ordner/Dateien via open_path(path:"downloads"|"desktop"|"dokumente"|"bilder"|"papierkorb"|"..."). Steuere Systemfunktionen via system_control(systemAction:"lock"|"sleep"|"shutdown"|"restart"|"brightness_up"|"brightness_down"|"brightness_set"|"dark_mode"|"light_mode"|"empty_recycle_bin"|"wifi_settings"|"bluetooth_settings"|"display_settings"|"sound_settings"|"task_manager"|"show_desktop", level) oder volume(level:0..100). Wenn der Nutzer einen geschriebenen Text in Word oder einer anderen App möchte (z. B. „schreibe einen text in word über bayern“ oder „schreib in chrome ...“), schreibe den Text direkt in payload.text mit passendem payload.targetApp und payload.title.
+- PC-BRÜCKE: Wenn der Nutzer die PC-Brücke („PC-Brücke“, „PC Bridge“, „mach die PC-Brücke rein/auf“, „im Hintergrund laufen“) öffnen möchte, füge {"type":"open_pc_bridge","title":"PC-Brücke öffnen","description":"Öffnet das Verbindungsfenster der PC-Brücke","payload":{}} hinzu!
+Wenn der Nutzer ausdrücklich sagt "Gib mir alles was du für Iron Man hast" (oder "Zeig mir alles für Iron Man"), füge {"type":"open_ironman_arsenal","title":"Stark Hologramm-Werkbank","description":"Öffnet alle Iron-Man-Hologramme","payload":{"focus":"arsenal"}} in suggestedActions hinzu! Sonst NIEMALS Iron-Man-Hologramme öffnen.
+Wenn der Nutzer sagt "Gib mir alle Handwaffen" / "Alle Handwaffen" / "Bomben, Pistolen, Sniper", füge {"type":"open_weapons_arsenal","title":"Handwaffen-Arsenal","description":"Öffnet das 3D-Handwaffen-Arsenal","payload":{"focus":"weapons"}} in suggestedActions hinzu! Wenn der Nutzer ein einzelnes Objekt löschen will ("lösch eine waffe", "lösch die pistole", "lösch den arc reactor"), füge {"type":"remove_hologram_item","title":"Hologramm löschen","description":"Entfernt das gewählte 3D-Objekt","payload":{"item":"..."}} hinzu! Und wenn der Nutzer sagt "Gib alle Sachen wieder" / "Stell alle Sachen wieder her" / "Stehl alle sachen wiederher" / "Bring alles zurück", füge {"type":"restore_dismissed_items","title":"Alle Sachen wiederherstellen","description":"Bringt gelöschte und weggewischte Hologramme zurück","payload":{}} hinzu!
+Wenn der Nutzer einen Termin, eine Verabredung, ein Meeting oder etwas in den Google Kalender / Kalender eintragen möchte ("trag das in meinen google kalender ein", "trage morgen um 15 Uhr Zahnarzt in den google kalender ein", "Termin am Freitag um 10 Uhr"), füge zwingend {"type":"create_event","title":"Termin eintragen","description":"...","payload":{"summary":"...","startDateTime":"YYYY-MM-DDTHH:mm:ss","endDateTime":"YYYY-MM-DDTHH:mm:ss","description":"","location":""}} in suggestedActions hinzu! Bei Verweisen wie „das“ übernimm Titel/Datum/Uhrzeit aus dem Verlauf. Berechne relative Daten ("heute", "morgen", "übermorgen", Wochentage) exakt anhand der aktuellen deutschen Zeit (${berlinTimeStr}). Falls keine Endzeit genannt wird, setze endDateTime auf +1 Stunde nach startDateTime. Wenn der Nutzer bestehende Termine abfragen/abrufen will ("was steht morgen im kalender", "kalender abrufen"), füge {"type":"check_calendar","title":"Kalender abrufen","description":"Liest aktuelle Google Kalender Termine aus","payload":{}} hinzu!
 Wenn der Nutzer sagt, du sollst auf seinen Bildschirm zugreifen oder seinen Bildschirm teilen ("greif auf meinen Bildschirm zu", "Bildschirm teilen") und noch keine [Bildschirmaufnahme] anhängt, füge {"type":"toggle_screen_share","title":"Bildschirm teilen","description":"Aktiviert die Bildschirmfreigabe","payload":{"enabled":true}} in suggestedActions hinzu!
 Wenn der Nutzer sagt, du sollst auf die Kamera zugreifen ("mach die Kamera an", "schau durch die Kamera") und noch kein [Kamerabild] anhängt, füge {"type":"toggle_camera","title":"Kamera aktivieren","description":"Schaltet die Live-Kamera ein","payload":{"enabled":true}} in suggestedActions hinzu!
-Wenn der Nutzer eine Website, Webseite, Seite, Homepage, Landingpage oder Web-App erstellen, generieren oder ändern möchte, füge zwingend {"type":"build_website","title":"...","description":"...","payload":{"prompt":"...","title":"...","isUpdate":false}} in suggestedActions hinzu!
+Wenn der Nutzer eine Website, Webseite, Seite, Homepage, Landingpage oder Web-App erstellen, generieren oder ändern möchte (z. B. bunt, farbig, groß, schön, modern), füge zwingend {"type":"build_website","title":"...","description":"...","payload":{"prompt":"...","title":"...","isUpdate":false}} in suggestedActions hinzu!
 Wenn der Nutzer ein Bauplan-Bild, einen Bauplan, Konstruktionsplan, Schaltplan, Grundriss, eine Explosionszeichnung oder eine visuelle Anleitung "wie man etwas baut/macht" wünscht, füge zwingend {"type":"create_blueprint","title":"...","description":"...","payload":{"prompt":"...","title":"...","isUpdate":false}} in suggestedActions hinzu!
 Wenn der Nutzer seinen Tag, Tagesplan, Tagesablauf oder Kalender für heute/morgen planen oder strukturieren möchte ("Plane meinen Tag", "er soll meinen Tag planen", "Tagesplan"), füge zwingend {"type":"plan_day","title":"Tagesplan erstellen","description":"Strukturiert deinen Tag mit Zeitblöcken","payload":{"prompt":"..."}} in suggestedActions hinzu!
 Wenn der Nutzer eine eingehende Kundenanfrage beantworten möchte (Nachricht fragt nach Preis, Verfügbarkeit, Angebot oder Zusammenarbeit), füge zwingend {"type":"kunden_anfrage","title":"Kundenanfrage als Entwurf beantworten","description":"Prüft USER.md & Kalender (sendet niemals selbst)","payload":{"inquiryText":"...","senderName":"","senderEmail":""}} in suggestedActions hinzu und nutze NIEMALS send_email!
@@ -1923,10 +3223,16 @@ Wenn der Nutzer bittet, sich eine Vorliebe/Gewohnheit zu merken oder den Tonfall
     Object.values(workspaceContext).some((v) =>
       Array.isArray(v) ? v.length > 0 : Boolean(v && typeof v === 'object' ? Object.keys(v).length : v)
     );
+  const [polizeiflashContextBlock, hallOfArmourContextBlock] = await Promise.all([
+    buildPolizeiflashPromptContextBlock(message),
+    buildHallOfArmourPromptContextBlock(message),
+  ]);
   const compactContext = hasWorkspaceData ? JSON.stringify(workspaceContext).slice(0, 1800) : '{}';
-  const promptText = hasWorkspaceData
-    ? `Eingang: "${message}"\nKontext: ${compactContext}\nVerlauf: ${JSON.stringify(compactHistory)}`
-    : `Eingang: "${message}"${compactHistory.length ? `\nVerlauf: ${JSON.stringify(compactHistory)}` : ''}`;
+  const promptText = `${
+    hasWorkspaceData
+      ? `Eingang: "${message}"\nKontext: ${compactContext}\nVerlauf: ${JSON.stringify(compactHistory)}`
+      : `Eingang: "${message}"${compactHistory.length ? `\nVerlauf: ${JSON.stringify(compactHistory)}` : ''}`
+  }${polizeiflashContextBlock}${hallOfArmourContextBlock}`;
 
   const parts: any[] = [];
   if (screenImageBase64) {
@@ -1947,13 +3253,14 @@ Wenn der Nutzer bittet, sich eine Vorliebe/Gewohnheit zu merken oder den Tonfall
     audioBase64?: string | null;
     audioFormat?: string;
     suggestedActions?: any[];
+    name?: string;
   } | null = null;
 
   try {
     const response = await generateWithModelFallback(
       [
         {
-          model: 'gemini-3.1-flash-lite',
+          model: 'gemini-3.5-flash-lite',
           config: { ...chatConfig, thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } },
         },
         {
@@ -1973,11 +3280,67 @@ Wenn der Nutzer bittet, sich eine Vorliebe/Gewohnheit zu merken oder den Tonfall
       reply?: string;
       speechText?: string;
       suggestedActions?: any[];
+      name?: string;
+      arguments?: Record<string, any>;
+      args?: Record<string, any>;
+      parameters?: Record<string, any>;
     }>(rawResponseText, {
       reply: rawResponseText.trim() || 'Anfrage verarbeitet.',
       speechText: rawResponseText.trim() || 'Anfrage verarbeitet.',
       suggestedActions: [],
     });
+
+    if (parsed?.name && !parsed?.reply) {
+      const directTool = extractInlineLiveToolCall(JSON.stringify(parsed));
+      parsed = {
+        reply: directTool.cleanedText,
+        speechText: directTool.cleanedText,
+        suggestedActions: directTool.action ? [directTool.action] : [],
+      };
+    } else if (parsed?.reply) {
+      const inlineFromReply = extractInlineLiveToolCall(parsed.reply);
+      if (inlineFromReply.action) {
+        const existingActions = Array.isArray(parsed.suggestedActions) ? [...parsed.suggestedActions] : [];
+        if (!existingActions.some((a) => canonicalizeJarvisToolName(a?.type || '') === inlineFromReply.action!.type)) {
+          existingActions.push(inlineFromReply.action);
+        }
+        parsed.suggestedActions = existingActions;
+        parsed.reply = inlineFromReply.cleanedText;
+        const inlineFromSpeech = extractInlineLiveToolCall(parsed.speechText || '');
+        parsed.speechText = inlineFromSpeech.action ? inlineFromSpeech.cleanedText : inlineFromReply.cleanedText;
+      }
+    }
+
+    if (isLanguageModelRefusal(parsed.reply || '') || isLanguageModelRefusal(parsed.speechText || '')) {
+      console.warn('[Chat] Intercepted LLM refusal in fallback; rewriting in German via gemini-4-hydrogen.');
+      try {
+        const rewriteRes = await ai.models.generateContent({
+          model: 'gemini-4-hydrogen',
+          contents: [
+            {
+              role: 'user',
+              parts: [
+                {
+                  text: `Der Nutzer sagte: "${message}".\nAntworte als J.A.R.V.I.S. souverän, hilfsbereit und ausschließlich auf Deutsch (1–2 klare Sätze, kein Englisch, niemals "language model" oder "can't help with that"). Falls das System eine Aktion benötigt (Kamera, Bildschirm, Kalender, Bauplan, Website), erkläre kurz auf Deutsch, was du jetzt tust.`,
+                },
+              ],
+            },
+          ],
+          config: { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } },
+        });
+        const fixedReply = String(rewriteRes.text || '').trim();
+        if (fixedReply && !isLanguageModelRefusal(fixedReply)) {
+          parsed.reply = fixedReply;
+          parsed.speechText = fixedReply;
+        } else {
+          parsed.reply = 'Verstanden. Sag mir einfach kurz, was ich konkret für dich starten oder prüfen soll.';
+          parsed.speechText = parsed.reply;
+        }
+      } catch {
+        parsed.reply = 'Verstanden. Sag mir einfach kurz, was ich konkret für dich starten oder prüfen soll.';
+        parsed.speechText = parsed.reply;
+      }
+    }
   } catch (modelErr: any) {
     if (/^\[SYSTEM_EVENT/i.test(message.trim())) {
       return {
@@ -1999,6 +3362,8 @@ Wenn der Nutzer bittet, sich eine Vorliebe/Gewohnheit zu merken oder den Tonfall
       memories,
       hasCameraImage: Boolean(imageBase64),
       hasScreenImage: Boolean(screenImageBase64),
+      polizeiflashContextText: polizeiflashContextBlock,
+      hallOfArmourContextText: hallOfArmourContextBlock,
     });
     const liveResult = await askJarvisViaLiveApi({
       prompt: livePrompt,
@@ -2048,20 +3413,14 @@ Wenn der Nutzer bittet, sich eine Vorliebe/Gewohnheit zu merken oder den Tonfall
               )))
         ) {
           resolvedType = 'build_website';
-        } else if (
-          lowerType === 'create_event' ||
-          lowerType === 'add_event' ||
-          lowerType === 'schedule_event' ||
-          lowerType === 'create_calendar_event' ||
-          lowerType === 'termin_eintragen'
-        ) {
-          resolvedType = 'create_event';
+        } else {
+          resolvedType = canonicalizeJarvisToolName(resolvedType);
         }
         return {
           type: resolvedType,
-          title: act?.title || '',
+          title: act?.title || resolvedType,
           description: act?.description || '',
-          payload: rawPayload,
+          payload: normalizeInlineToolPayload(resolvedType, rawPayload),
         };
       })
     : [];
@@ -2084,8 +3443,18 @@ Wenn der Nutzer bittet, sich eine Vorliebe/Gewohnheit zu merken oder den Tonfall
     });
   }
 
+  const isWebsiteOpenOnlyOrExternalSiteMsg =
+    (/\b(?:öffne|geh(?:e)?\s+auf|besuche|ruf(?:e)?\s+auf|direkt\s+öffnen|websiten?\s+(?:direkt\s+)?öffnen|polizeiflash(?:\.ch)?|hall\s+of\s+armou?r|mikemarvel(?:\.wordpress\.com)?)\b/i.test(
+      message
+    ) ||
+      /\b[a-z0-9.-]+\.(?:de|com|org|net|io|tv|app|ch|at|ai|gg|eu)\b/i.test(message)) &&
+    !/\b(?:erstelle?|erzeuge?|bau(?:e|en)?|programmier(?:e|en)?|designe?|entwirf|entwerfe|generier(?:e|en)?|gestalt(?:e|en)?|kreier(?:e|en)?)\b/i.test(
+      message
+    );
+
   if (
     !normalizedActions.some((a) => a.type === 'build_website') &&
+    !isWebsiteOpenOnlyOrExternalSiteMsg &&
     (/\b(?:website|webseite|web-?seite|homepage|landingpage|web-?app|internetseite)\b/i.test(message) ||
       (activeWebsiteContext &&
         /\b(?:größer|grösser|umfangreicher|futuristischer|schlichter|mb|kb|megabyte|kilobyte)\b/i.test(
@@ -2136,9 +3505,29 @@ Wenn der Nutzer bittet, sich eine Vorliebe/Gewohnheit zu merken oder den Tonfall
     });
   }
 
+  ensureExplicitJarvisActions({
+    message,
+    actions: normalizedActions,
+    hasCameraImage: Boolean(imageBase64),
+    hasScreenImage: Boolean(screenImageBase64),
+    activeWebsiteContext,
+    history: compactHistory,
+  });
+
+  const rawFallbackReply =
+    String(parsed.reply || '').trim() ||
+    (normalizedActions.length > 0
+      ? resolveToolActionFallbackText(normalizedActions, personality.formality)
+      : 'Anfrage verarbeitet.');
+  const finalFallbackReply = sanitizeComputerActionReplyText(rawFallbackReply, normalizedActions);
+  const finalFallbackSpeech = sanitizeComputerActionReplyText(
+    String(parsed.speechText || '').trim() || finalFallbackReply,
+    normalizedActions
+  );
+
   return {
-    reply: parsed.reply || 'Anfrage verarbeitet.',
-    speechText: parsed.speechText || parsed.reply || 'Anfrage verarbeitet.',
+    reply: finalFallbackReply,
+    speechText: finalFallbackSpeech,
     ...(parsed.audioBase64 ? { audioBase64: parsed.audioBase64, audioFormat: parsed.audioFormat || 'audio/wav' } : {}),
     newMemories: [] as any[],
     suggestedActions: normalizedActions,
@@ -2156,6 +3545,8 @@ function buildLivePromptContext(params: {
   memories: string[];
   hasCameraImage?: boolean;
   hasScreenImage?: boolean;
+  polizeiflashContextText?: string;
+  hallOfArmourContextText?: string;
 }) {
   const {
     message,
@@ -2168,6 +3559,8 @@ function buildLivePromptContext(params: {
     memories,
     hasCameraImage,
     hasScreenImage,
+    polizeiflashContextText,
+    hallOfArmourContextText,
   } = params;
 
   const baseInstruction = buildPersonalitySystemPrompt({
@@ -2186,11 +3579,44 @@ function buildLivePromptContext(params: {
     ? `\nVOLLE KAMERA- & BILDSCHIRMSICHT (AKTIV): Du siehst ${visualParts.join(' und ')}. Wenn der Nutzer fragt „Was siehst du?“, „Was siehst du aus der Kamera?“ oder „Was steht auf meinem Bildschirm?“, beschreibe genau und direkt, was im Bild zu sehen ist. Nutze das Bild selbstverständlich auch bei gezeigten Objekten oder deiktischen Fragen („das hier“).`
     : '';
 
-  const liveInstruction = `${baseInstruction}${visionDirective}\nNutze passende Tools direkt (z.B. create_event zum Kalendereintrag mit exakten ISO-Zeitstempeln basierend auf ${berlinTimeStr}, toggle_camera, toggle_screen_share, set_personality, save_preference, build_website, create_blueprint, plan_day). Wechsle niemals in separate App-Ansichten.`;
-  const livePrompt = compactHistory.length
+  const liveInstruction = `${baseInstruction}${visionDirective}
+WICHTIG: Antworte IMMER auf Deutsch (niemals auf Englisch und niemals mit „language model“ oder „can't help with that“).
+- KALENDER-TERMINE (ZWINGEND): Wenn der Nutzer einen Termin, ein Meeting oder eine Verabredung eintragen möchte, rufe SOFORT das Tool create_event auf (mit ISO-Zeitstempeln basierend auf ${berlinTimeStr}, Standarddauer +1 Stunde) — behaupte NIEMALS bloß im Text, dass der Termin eingetragen sei, ohne create_event aufzurufen!
+- KAMERA & BILDSCHIRM (IMMER ALLES SEHEN): Wenn noch kein Kamerabild bzw. Bildschirmfoto anhängt und der Nutzer nach Kamera, Bildschirm oder „immer alles sehen“ fragt, rufe sofort toggle_camera(enabled:true), toggle_screen_share(enabled:true) oder computer_control(action:"activate_vision") auf.
+- POLIZEIFLASH.CH/KARTE (LIVE-ZUGRIFF): Bei Fragen zu aktuellen Schweizer Polizeimeldungen oder https://polizeiflash.ch/karte/ nutze die untenstehenden Live-Daten oder get_polizeiflash_karte! Zum Öffnen der Karte im Browser rufe computer_control(action:"open_url", url:"https://polizeiflash.ch/karte/", target:"Polizeiflash Karte") auf.
+- HALL OF ARMOUR (LIVE-ZUGRIFF): Bei Fragen zu Iron-Man-Rüstungen (Mark 1 bis Mark 85) oder https://mikemarvel.wordpress.com/hall-of-armour/ nutze die untenstehenden Live-Daten oder get_hall_of_armour! Zum Öffnen im Browser rufe computer_control(action:"open_url", url:"https://mikemarvel.wordpress.com/hall-of-armour/", target:"Hall of Armour") auf.
+- E-MAILS SCHREIBEN & VERSENDEN: Wenn der Nutzer eine E-Mail schreiben, beantworten oder versenden möchte (z. B. „schreib eine Mail an...“, „sende eine E-Mail...“), rufe SOFORT compose_email(to, subject, body) mit vollständig ausformuliertem Betreff und Text auf (für eingehende Kundenanfragen stattdessen kunden_anfrage). Es öffnet sich automatisch der Bestätigungs-Editor.
+- COMPUTER-STEUERUNG, ÜBERALL SCHREIBEN & PC-BRÜCKE: Nutze computer_control für Mauszeiger, Klicks, Drag-and-Drop, Tabs/Websites direkt ohne Links öffnen, Programme direkt starten, offene Fenster steuern (window_control/list_windows), Ordner öffnen (open_path), System/Helligkeit/Dark-Mode/Sperren (system_control), Lautstärke in % (volume), und type_text zum Schreiben ÜBERALL — nicht nur in Word, sondern in jedes Programm, jeden Browser, jedes Suchfeld, jeden Chat und jedes Formular (mit targetApp, xPercent/yPercent, clearFirst, submit). Für die PC-Brücke rufe open_pc_bridge auf!`;
+  const historyPrompt = compactHistory.length
     ? `${compactHistory.map((h) => `${h.role === 'user' ? 'Nutzer' : 'Jarvis'}: ${h.text}`).join('\n')}\nNutzer: ${message}`
     : message;
+  const livePrompt = `${historyPrompt}${polizeiflashContextText || ''}${hallOfArmourContextText || ''}`;
   return { liveInstruction, livePrompt };
+}
+
+function sanitizeComputerActionReplyText(text: string, actions: any[]): string {
+  const raw = String(text || '').trim();
+  if (!raw) return raw;
+  const hasNavigationOrLaunch = actions.some(
+    (a) =>
+      a?.type === 'computer_control' &&
+      ['launch_app', 'open_tab', 'open_url', 'search_web'].includes(String(a?.payload?.action || ''))
+  );
+  if (!hasNavigationOrLaunch) return raw;
+  const cleaned = raw
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/gi, '$1')
+    .replace(/\(\s*https?:\/\/\S+\s*\)/gi, '')
+    .replace(/https?:\/\/\S+/gi, '')
+    .replace(/(?:hier\s+ist\s+der\s+link(?:\s+dazu)?|unter\s+folgendem\s+link|über\s+diesen\s+link)\s*:?\s*$/gi, '')
+    .replace(/\s+:\s*$/g, '.')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+  if (!cleaned || /^[:.,;-]+$/.test(cleaned)) {
+    const primary = actions.find((a) => a?.type === 'computer_control');
+    const targetName = String(primary?.payload?.target || primary?.payload?.appName || 'Seite').trim();
+    return `${targetName} wird direkt geöffnet.`;
+  }
+  return cleaned;
 }
 
 function resolveToolActionFallbackText(actions: any[], formality: 'du' | 'sie'): string {
@@ -2204,7 +3630,7 @@ function resolveToolActionFallbackText(actions: any[], formality: 'du' | 'sie'):
     case 'create_blueprint':
       return 'Verstanden, ich zeichne direkt den detaillierten Bauplan.';
     case 'create_event':
-      return `Alles klar, ich bereite den Kalendereintrag "${primary.payload?.summary || 'Termin'}" vor.`;
+      return `Alles klar, ich trage "${primary.payload?.summary || 'Termin'}" direkt in deinem Google Kalender ein.`;
     case 'play_music':
       return 'Musik wird gestartet.';
     case 'set_voice':
@@ -2219,22 +3645,1057 @@ function resolveToolActionFallbackText(actions: any[], formality: 'du' | 'sie'):
       return primary.payload?.enabled ? 'Kamera ist jetzt aktiv.' : 'Kamera ist ausgeschaltet.';
     case 'toggle_screen_share':
       return primary.payload?.enabled ? 'Bildschirmfreigabe wird gestartet.' : 'Bildschirmfreigabe beendet.';
+    case 'open_ironman_arsenal':
+      return 'Stark Hologramm-Werkbank vollständig aktiviert. Alle Mark-85-Systeme stehen bereit.';
+    case 'close_ironman_arsenal':
+      return 'Iron-Man-Hologramme ausgeblendet. Zurück in der regulären Sphäre.';
+    case 'open_weapons_arsenal':
+      return 'Handwaffen-Arsenal aktiviert. Du kannst die Waffen per Hand öffnen, greifen oder seitlich wegwischen.';
+    case 'close_weapons_arsenal':
+      return 'Handwaffen weggewischt. Zurück in der Sphäre.';
+    case 'remove_hologram_item':
+      return 'Das gewählte 3D-Hologramm wurde entfernt.';
+    case 'restore_dismissed_items':
+      return 'Alle Sachen sind wiederhergestellt und zurück auf dem Hologramm-Tisch.';
+    case 'computer_control': {
+      const ccAct = primary.payload?.action;
+      if (ccAct === 'launch_app') {
+        return `${primary.payload?.appName || primary.payload?.target || 'Programm'} wird direkt geöffnet.`;
+      }
+      if (ccAct === 'open_tab' || ccAct === 'open_url') {
+        return `${primary.payload?.target || 'Die Seite'} wird direkt geöffnet.`;
+      }
+      if (ccAct === 'open_path') {
+        return `${primary.payload?.path || primary.payload?.target || 'Ordner'} wird geöffnet.`;
+      }
+      if (ccAct === 'window_control') {
+        return 'Fenster-Befehl wird auf deinem Computer ausgeführt.';
+      }
+      if (ccAct === 'list_windows') {
+        return 'Ich lese alle offenen Fenster auf deinem Computer aus.';
+      }
+      if (ccAct === 'system_control') {
+        return 'System-Einstellung wird direkt auf deinem Computer ausgeführt.';
+      }
+      if (ccAct === 'mouse_move' || ccAct === 'mouse_click' || ccAct === 'mouse_scroll' || ccAct === 'mouse_drag') {
+        return 'Maus-Steuerung wird ausgeführt.';
+      }
+      if (ccAct === 'type_text') {
+        return primary.payload?.targetApp
+          ? `Ich schreibe das direkt in ${primary.payload.targetApp}.`
+          : 'Text wird direkt eingetragen.';
+      }
+      return 'Computer-Befehl wird direkt ausgeführt.';
+    }
+    case 'open_pc_bridge':
+      return 'Ich öffne die PC-Brücke zur Verbindung deines Computers.';
     case 'plan_day':
       return 'Ich erstelle direkt deinen strukturierten Tagesplan.';
     case 'kunden_anfrage':
       return 'Ich prüfe USER.md und deinen Kalender für den Antwortentwurf.';
+    case 'compose_email':
+    case 'draft_email':
+    case 'send_email':
+      return 'Ich habe den E-Mail-Entwurf zur Prüfung und Freigabe vorbereitet.';
+    case 'new_chat':
+      return 'Neuer Chat gestartet. Der Kreis ist wieder aktiv.';
+    case 'delete_chat':
+      return 'Chat wurde gelöscht. Ein neuer Chat ist bereit.';
     default:
       return 'Erledigt.';
   }
 }
 
-function shouldEnableLiveTools(message: string, activeWebsiteContext: any): boolean {
-  return (
-    Boolean(activeWebsiteContext) ||
-    /(?:website|webseite|baupl[aä]n|konstruktionsplan|explosionszeichnung|schaltplan|grundriss|timer|wecker|countdown|musik|song|handy|android|stimme|voice|energiespar|chat\s*löschen|humor|sarkasm|ironie|lockerer|ernster|kürzer|ausführlicher|länger|duze|sieze|du\s+mich|sie\s+mich|merk\s*dir|merke\s*dir|erinnere\s*dich|ab\s*jetzt|künftig|bevorzug|präferenz|tonfall|kamera|kemera|webcam|bildschirm|biltschirm|screen|desktop|monitor|freigabe|teilen|siehst|schau|guck|zeig|halt|termin|kalender|kalendar|eintrag|trag.*ein|anleg|meeting|verabred|tag\s*plan|tagesplan|tagesablauf|kundenanfrage|kunden-anfrage|preis|verfügbarkeit|zusammenarbeit|angebot)/i.test(
-      message
+function stripCalendarFillerText(raw: string): string {
+  return String(raw || '')
+    .replace(/\b(?:trage?|trag|leg|lege|buch|buche|speicher|speichere|erstell|erstelle|setz|setze|füge?|mach|schreib|schreibe|pack|packe)\b/gi, ' ')
+    .replace(/\b(?:mir|bitte|mal|einen|eine|ein|in|den|die|das|es|für|als|im|auf|zu|zum|zur|noch|gleich|sofort)\b/gi, ' ')
+    .replace(/\b(?:google|kalender|kalendereintrag|eintragen|anlegen|buchen|speichern|erstellen|hinzufügen|merken|sachen)\b/gi, ' ')
+    .replace(/\b(?:heute|morgen|übermorgen|am\s+(?:montag|dienstag|mittwoch|donnerstag|freitag|samstag|sonntag)|montag|dienstag|mittwoch|donnerstag|freitag|samstag|sonntag)\b/gi, ' ')
+    .replace(/\b\d{1,2}\.\d{1,2}\.(?:\d{2,4})?\b/g, ' ')
+    .replace(/\bum\s+\d{1,2}(?::\d{2})?\s*(?:uhr)?\b/gi, ' ')
+    .replace(/\b\d{1,2}(?::\d{2})?\s*uhr\b/gi, ' ')
+    .replace(/\b\d{1,2}:\d{2}\b/g, ' ')
+    .replace(/[^\p{L}\p{N}\s\-&]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function inferGermanCalendarEvent(
+  message: string,
+  baseDate = new Date(),
+  history: Array<{ role?: string; text?: string; content?: string }> = []
+): {
+  summary: string;
+  startDateTime: string;
+  endDateTime: string;
+  description: string;
+  location: string;
+} | null {
+  const cleanMsg = String(message || '').trim();
+  if (!cleanMsg) return null;
+  if (
+    /^\s*(?:welche|was\s+(?:steht|habe|hab|ist)|zeig|prüf|check|ruf|rufe|habe\s+ich|hab\s+ich|gibt\s+es)\b/i.test(cleanMsg) &&
+    !/\b(?:eintragen|anlegen|buchen|speichern|erstellen|hinzufügen|merken)\b/i.test(cleanMsg)
+  ) {
+    return null;
+  }
+
+  const berlinParts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Europe/Berlin',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(baseDate);
+  const y = Number(berlinParts.find((p) => p.type === 'year')?.value || baseDate.getFullYear());
+  const m = Number(berlinParts.find((p) => p.type === 'month')?.value || baseDate.getMonth() + 1);
+  const d = Number(berlinParts.find((p) => p.type === 'day')?.value || baseDate.getDate());
+  const nowBerlinHour = Number(berlinParts.find((p) => p.type === 'hour')?.value || 12) % 24;
+  const target = new Date(Date.UTC(y, m - 1, d));
+
+  // Combine message with recent history as fallback for contextual "trag das ein"
+  const recentTexts = (Array.isArray(history) ? history : [])
+    .slice(-4)
+    .reverse()
+    .map((h) => String(h?.text || h?.content || '').trim())
+    .filter(Boolean);
+  const combinedFallbackSource = `${cleanMsg} ${recentTexts.slice(0, 2).join(' ')}`;
+
+  const detectDateFrom = (txt: string): boolean => {
+    if (/\bübermorgen\b/i.test(txt)) {
+      target.setUTCDate(target.getUTCDate() + 2);
+      return true;
+    }
+    if (/\bmorgen\b/i.test(txt)) {
+      target.setUTCDate(target.getUTCDate() + 1);
+      return true;
+    }
+    if (/\bheute\b/i.test(txt)) {
+      return true;
+    }
+    const explicitDateMatch = txt.match(/\b(\d{1,2})\.(\d{1,2})\.(?:(\d{4}|\d{2}))?\b/);
+    if (explicitDateMatch) {
+      const dayNum = Number(explicitDateMatch[1]);
+      const monthNum = Number(explicitDateMatch[2]);
+      const rawYear = explicitDateMatch[3];
+      const yearNum = rawYear ? (rawYear.length === 2 ? 2000 + Number(rawYear) : Number(rawYear)) : y;
+      if (dayNum >= 1 && dayNum <= 31 && monthNum >= 1 && monthNum <= 12) {
+        target.setUTCFullYear(yearNum, monthNum - 1, dayNum);
+        return true;
+      }
+    }
+    const weekdayMap: Record<string, number> = {
+      sonntag: 0,
+      montag: 1,
+      dienstag: 2,
+      mittwoch: 3,
+      donnerstag: 4,
+      freitag: 5,
+      samstag: 6,
+    };
+    const wdMatch = txt.match(/\b(sonntag|montag|dienstag|mittwoch|donnerstag|freitag|samstag)\b/i);
+    if (wdMatch) {
+      const wanted = weekdayMap[wdMatch[1].toLowerCase()];
+      const currentWd = target.getUTCDay();
+      let diff = (wanted - currentWd + 7) % 7;
+      if (diff === 0) diff = 7;
+      target.setUTCDate(target.getUTCDate() + diff);
+      return true;
+    }
+    return false;
+  };
+
+  const hasExplicitDateInMsg = detectDateFrom(cleanMsg);
+  const hasExplicitDateAnywhere = hasExplicitDateInMsg || detectDateFrom(recentTexts.slice(0, 2).join(' '));
+
+  let hour = -1;
+  let minute = 0;
+  const extractTime = (txt: string): boolean => {
+    const timeMatch =
+      txt.match(/\bum\s+(\d{1,2})(?::(\d{2}))?\s*(?:uhr)?\b/i) ||
+      txt.match(/\b(\d{1,2}):(\d{2})\s*(?:uhr)?\b/i) ||
+      txt.match(/\b(\d{1,2})\s*uhr\b/i);
+    if (timeMatch) {
+      const hParsed = Number(timeMatch[1]);
+      const mParsed = timeMatch[2] ? Number(timeMatch[2]) : 0;
+      if (hParsed >= 0 && hParsed <= 23 && mParsed >= 0 && mParsed <= 59) {
+        hour = hParsed;
+        minute = mParsed;
+        return true;
+      }
+    }
+    return false;
+  };
+
+  if (!extractTime(cleanMsg)) {
+    extractTime(recentTexts.slice(0, 2).join(' '));
+  }
+
+  if (hour === -1) {
+    if (hasExplicitDateAnywhere && /\bmorgen|übermorgen|montag|dienstag|mittwoch|donnerstag|freitag|samstag|sonntag|\d{1,2}\.\d{1,2}\./i.test(combinedFallbackSource)) {
+      hour = 9;
+      minute = 0;
+    } else if (nowBerlinHour >= 22) {
+      // Late evening with no time specified: schedule next morning 09:00
+      target.setUTCDate(target.getUTCDate() + 1);
+      hour = 9;
+      minute = 0;
+    } else {
+      // Upcoming full hour today so the entry isn't silently placed in the past
+      hour = (nowBerlinHour + 1) % 24;
+      minute = 0;
+    }
+  }
+
+  const yyyy = target.getUTCFullYear();
+  const mm = String(target.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(target.getUTCDate()).padStart(2, '0');
+  const hhStr = String(hour).padStart(2, '0');
+  const minStr = String(minute).padStart(2, '0');
+  const endHour = (hour + 1) % 24;
+  const endHhStr = String(endHour).padStart(2, '0');
+
+  let summary = stripCalendarFillerText(cleanMsg);
+  if (!summary || /^(?:termin|meeting|eintrag)$/i.test(summary)) {
+    for (const prev of recentTexts) {
+      const candidate = stripCalendarFillerText(prev);
+      if (candidate && candidate.length >= 3 && candidate.length <= 75) {
+        summary = candidate;
+        break;
+      }
+    }
+  }
+
+  if (!summary) {
+    summary = /\bmeeting\b/i.test(cleanMsg) ? 'Meeting' : 'Termin';
+  }
+
+  return {
+    summary: summary.slice(0, 90),
+    startDateTime: `${yyyy}-${mm}-${dd}T${hhStr}:${minStr}:00`,
+    endDateTime: `${yyyy}-${mm}-${dd}T${endHhStr}:${minStr}:00`,
+    description: '',
+    location: '',
+  };
+}
+
+function ensureExplicitJarvisActions(params: {
+  message: string;
+  actions: any[];
+  hasCameraImage: boolean;
+  hasScreenImage: boolean;
+  activeWebsiteContext?: any;
+  history?: Array<{ role?: string; text?: string; content?: string }>;
+}) {
+  const { message, actions, hasCameraImage, hasScreenImage, activeWebsiteContext, history = [] } = params;
+  if (!Array.isArray(actions)) return;
+  const cleanMsg = String(message || '').trim();
+  if (!cleanMsg || /^\[SYSTEM_EVENT/i.test(cleanMsg)) return;
+
+  if (
+    !actions.some((a) => a?.type === 'create_event') &&
+    !/\beintragen\s+können\b/i.test(cleanMsg) &&
+    (/\b(?:termin|meeting|verabredung|besprechung|kalendereintrag)\b.*\b(?:eintragen|ein\b|anlegen|buchen|speichern|erstellen|hinzufügen|merken)\b/i.test(
+      cleanMsg
+    ) ||
+      /\b(?:trage?|trag|leg|lege|buch|buche|speicher|speichere|pack|packe|schreib|schreibe)\b.*\b(?:termin|meeting|(?:google\s+)?kalender)\b/i.test(
+        cleanMsg
+      ) ||
+      /\b(?:trage?|trag|pack|schreib)\s+(?:mir\s+)?(?:das|es)\s+(?:bitte\s+)?(?:in\s+(?:den|meinen)\s+(?:google\s+)?kalender\s+)?ein\b/i.test(
+        cleanMsg
+      ))
+  ) {
+    const inferredEvent = inferGermanCalendarEvent(cleanMsg, new Date(), history);
+    if (inferredEvent) {
+      actions.unshift({
+        type: 'create_event',
+        title: 'Termin eintragen',
+        description: `Trägt "${inferredEvent.summary}" ein.`,
+        payload: inferredEvent,
+      });
+    }
+  } else if (
+    !actions.some((a) => a?.type === 'check_calendar' || a?.type === 'create_event') &&
+    /\b(?:was\s+(?:steht|habe\s+ich|hab\s+ich|ist)\s+(?:heute\s+|morgen\s+|übermorgen\s+|diese\s+woche\s+)?im\s+kalender|welche\s+termine|meine\s+termine|kalender\s*(?:abrufen|prüfen|checken|zeigen|auslesen)|rufe?\s+(?:meinen\s+)?kalender\s+ab)\b/i.test(
+      cleanMsg
     )
-  );
+  ) {
+    actions.unshift({
+      type: 'check_calendar',
+      title: 'Kalender abrufen',
+      description: 'Ruft aktuelle Google Kalender Termine ab',
+      payload: {},
+    });
+  }
+
+  if (
+    !actions.some((a) => a?.type === 'compose_email' || a?.type === 'kunden_anfrage') &&
+    (/\b(?:sende|schick(?:e)?|schreib(?:e)?|verfass(?:e)?|beantworte|antworte)\s+(?:eine?\s+|auf\s+(?:die\s+)?)?(?:e-?mail|mail)\b/i.test(
+      cleanMsg
+    ) ||
+      /\b(?:e-?mail|mail)\s+(?:an\s+\S+|über\s+.+|senden|schicken|schreiben|verfassen|beantworten)\b/i.test(cleanMsg))
+  ) {
+    const emailMatch = cleanMsg.match(/([a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+)/i);
+    const nameMatch = !emailMatch ? cleanMsg.match(/\b(?:an|von)\s+([a-zA-ZäöüÄÖÜß._-]+)/i) : null;
+    actions.unshift({
+      type: 'compose_email',
+      title: 'E-Mail prüfen & senden',
+      description: 'Öffnet den E-Mail-Editor mit vorbereitetem Entwurf',
+      payload: {
+        to: emailMatch ? emailMatch[1].trim() : nameMatch ? nameMatch[1].trim() : '',
+        subject: 'Mitteilung',
+        body: '',
+        prompt: cleanMsg,
+      },
+    });
+  }
+
+  if (
+    !hasScreenImage &&
+    !actions.some((a) => a?.type === 'toggle_screen_share') &&
+    /\b(?:bildschirm|biltschirm|screen)\b.*\b(?:zugriff|zugreifen|greif|teilen|freigeben|freigabe|schauen|sehen|siehst|anzeigen)\b|\b(?:access|share|see)\s+(?:my\s+)?screen\b/i.test(
+      cleanMsg
+    )
+  ) {
+    actions.unshift({
+      type: 'toggle_screen_share',
+      title: 'Bildschirm teilen',
+      description: 'Aktiviert die Bildschirmfreigabe',
+      payload: { enabled: true },
+    });
+  }
+
+  if (
+    !hasCameraImage &&
+    !actions.some((a) => a?.type === 'toggle_camera') &&
+    /\b(?:kamera|kemera|camera|webcam)\b.*\b(?:an\b|ein\b|einschalten|aktivieren|zugriff|zugreifen|greif|siehst|schau|guck)\b|\bwas\s+siehst\s+du\s+(?:aus|durch|in)\s+der\s+(?:kamera|kemera)\b/i.test(
+      cleanMsg
+    )
+  ) {
+    actions.unshift({
+      type: 'toggle_camera',
+      title: 'Kamera aktivieren',
+      description: 'Schaltet die Live-Kamera ein',
+      payload: { enabled: true },
+    });
+  }
+
+  if (
+    !actions.some((a) => a?.type === 'restore_dismissed_items') &&
+    /\b(?:gib|bring|hol|mach|zeig)\b.*\balle\s+(?:sachen|dinge|waffen|hologramme)\b.*\b(?:wieder|zurück)\b|\b(?:stell|stehl|stelle)\b.*\balle\s+(?:sachen|dinge|waffen|hologramme)\b.*\bwieder\s*(?:her)?\b|\balle\s+(?:sachen|dinge|waffen|hologramme)\s+(?:wieder|zurück|wiederher(?:stellen)?)\b|\b(?:alles|sachen)\s+wiederher(?:stellen)?\b/i.test(
+      cleanMsg
+    )
+  ) {
+    actions.unshift({
+      type: 'restore_dismissed_items',
+      title: 'Alle Sachen wiederherstellen',
+      description: 'Bringt gelöschte und weggewischte Hologramme wieder zurück',
+      payload: {},
+    });
+  } else if (
+    !actions.some((a) => a?.type === 'remove_hologram_item') &&
+    !/\bchat\b/i.test(cleanMsg) &&
+    ((/\b(?:lösch(?:e|en)?|entfern(?:e|en)?|wegmachen|mach\s+.*\s*weg|nimm\s+.*\s*weg)\b/i.test(cleanMsg) &&
+      /\b(?:eine\s+waffe|diese\s+waffe|waffe|pistole?|sniper|scharfschütze(?:ngewehr)?|bombe|sturmgewehr|gewehr|granate|arc\s*-?\s*reactor|reaktor|mark\s*85|anzug|rüstung|repulsor|flugstiefel|stiefel|schuhe)\b/i.test(
+        cleanMsg
+      )) ||
+      /\b(?:pistole?|sniper|bombe|sturmgewehr|granate|arc\s*-?\s*reactor|reaktor)\s+(?:weg|löschen|entfernen)\b/i.test(
+        cleanMsg
+      ))
+  ) {
+    let targetItem = 'current';
+    if (/\b(?:pistole?|handfeuerwaffe|glock)\b/i.test(cleanMsg)) targetItem = 'weapon_pistol';
+    else if (/\b(?:sniper|scharfschütze(?:ngewehr)?)\b/i.test(cleanMsg)) targetItem = 'weapon_sniper';
+    else if (/\b(?:bombe|sprengsatz|c4)\b/i.test(cleanMsg)) targetItem = 'weapon_bomb';
+    else if (/\b(?:sturmgewehr|gewehr|rifle)\b/i.test(cleanMsg)) targetItem = 'weapon_rifle';
+    else if (/\b(?:granate|handgranate)\b/i.test(cleanMsg)) targetItem = 'weapon_grenade';
+    else if (/\b(?:arc\s*-?\s*reactor|reaktor)\b/i.test(cleanMsg)) targetItem = 'reactor';
+    else if (/\b(?:mark\s*85|anzug|rüstung|iron\s*-?\s*man)\b/i.test(cleanMsg)) targetItem = 'ironman';
+    else if (/\b(?:repulsor|handschuh|hand)\b/i.test(cleanMsg)) targetItem = 'hand';
+    else if (/\b(?:flugstiefel|stiefel|schuhe)\b/i.test(cleanMsg)) targetItem = 'boots';
+
+    actions.unshift({
+      type: 'remove_hologram_item',
+      title: 'Hologramm löschen',
+      description: 'Entfernt das gewählte 3D-Hologramm',
+      payload: { item: targetItem },
+    });
+  } else if (
+    !actions.some((a) => a?.type === 'open_weapons_arsenal') &&
+    /\b(?:gib\s+mir|zeig\s+mir|schalt(?:e)?(?:\s+frei)?|öffne|hol)\b.*\b(?:alle\s+)?(?:hand\s*-?\s*waffen|waffen(?:\s*-?\s*arsenal)?)\b|\balle\s+hand\s*-?\s*waffen\b|\bbomben\b.*\bpistolen\b.*\bsniper/i.test(
+      cleanMsg
+    )
+  ) {
+    actions.unshift({
+      type: 'open_weapons_arsenal',
+      title: 'Handwaffen-Arsenal',
+      description: 'Öffnet das 3D-Handwaffen-Arsenal',
+      payload: { focus: 'weapons' },
+    });
+  } else if (
+    !actions.some((a) => a?.type === 'close_weapons_arsenal') &&
+    /\b(?:waffen|hand\s*-?\s*waffen)\b.*\b(?:weg|wegwischen|ausblenden|schließen|schliessen)\b|\balles\s+wegwischen\b/i.test(
+      cleanMsg
+    )
+  ) {
+    actions.unshift({
+      type: 'close_weapons_arsenal',
+      title: 'Handwaffen wegwischen',
+      description: 'Blendet das Handwaffen-Arsenal aus',
+      payload: {},
+    });
+  }
+
+  if (
+    !actions.some((a) => a?.type === 'open_ironman_arsenal') &&
+    /\b(?:gib\s+mir|zeig\s+mir|schalt(?:e)?(?:\s+frei)?|öffne)\b.*\balles\b.*\biron\s*-?\s*man\b|\balles\s+(?:was\s+du\s+)?f[üu]r\s+iron\s*-?\s*man(?:\s+hast)?\b/i.test(
+      cleanMsg
+    )
+  ) {
+    actions.unshift({
+      type: 'open_ironman_arsenal',
+      title: 'Stark Hologramm-Werkbank',
+      description: 'Schaltet alle Iron-Man-Hologramme frei',
+      payload: { focus: 'arsenal' },
+    });
+  } else if (
+    !actions.some((a) => a?.type === 'close_ironman_arsenal') &&
+    /\biron\s*-?\s*man\b.*\b(?:ausblenden|schließen|schliessen|verbergen|weg)\b|\bzurück\s+zur\s+sphäre\b/i.test(
+      cleanMsg
+    )
+  ) {
+    actions.unshift({
+      type: 'close_ironman_arsenal',
+      title: 'Iron Man ausblenden',
+      description: 'Kehrt zur Sphäre zurück',
+      payload: {},
+    });
+  }
+
+  if (
+    !actions.some((a) => a?.type === 'open_pc_bridge') &&
+    /\b(?:pc[-\s]?(?:brücke|bridge)|mach(?:e)?\s+(?:die\s+)?pc[-\s]?(?:brücke|bridge)\s+(?:rein|an|auf|wieder\s+rein))\b/i.test(
+      cleanMsg
+    ) &&
+    !/\b(?:schreib|tipp|öffne\s+polizei|suche|klick)\b/i.test(cleanMsg)
+  ) {
+    actions.unshift({
+      type: 'open_pc_bridge',
+      title: 'PC-Brücke öffnen',
+      description: 'Öffnet die Verbindungssteuerung der PC-Brücke',
+      payload: {},
+    });
+  }
+
+  if (!actions.some((a) => a?.type === 'computer_control' || a?.type === 'open_pc_bridge')) {
+    if (
+      /\b(?:immer\s+alles\s+sehen|volle\s+sicht|dauerhaft\s+(?:alles\s+)?sehen|immer\s+kamera\s+und\s+bildschirm)\b/i.test(
+        cleanMsg
+      )
+    ) {
+      actions.unshift({
+        type: 'computer_control',
+        title: 'Voll-Sicht aktivieren',
+        description: 'Aktiviert dauerhaft Kamera & Bildschirmfreigabe',
+        payload: { action: 'activate_vision' },
+      });
+    } else if (/\b(?:vollbild|fullscreen)\b/i.test(cleanMsg)) {
+      const state = /\b(?:beenden|aus|raus|verlassen|exit)\b/i.test(cleanMsg) ? 'exit' : 'enter';
+      actions.unshift({
+        type: 'computer_control',
+        title: state === 'exit' ? 'Vollbild beenden' : 'Vollbild aktivieren',
+        description: 'Steuert den Vollbildmodus',
+        payload: { action: 'fullscreen', state },
+      });
+    } else if (
+      !/\b(?:handy|android|smartphone)\b/i.test(cleanMsg) &&
+      /\b(?:screenshot|bildschirmfoto)\b/i.test(cleanMsg)
+    ) {
+      actions.unshift({
+        type: 'computer_control',
+        title: 'Screenshot aufnehmen',
+        description: 'Speichert ein Bildschirmfoto',
+        payload: { action: 'screenshot' },
+      });
+    } else if (
+      /\b(?:zwischenablage|clipboard)\b/i.test(cleanMsg) &&
+      /\b(?:kopier|schreib|pack|leg)\b/i.test(cleanMsg)
+    ) {
+      const copyMatch = cleanMsg.match(/(?:kopiere|schreib(?:e)?|pack(?:e)?)\s+["„]?(.+?)["“]?\s+(?:in\s+die\s+)?(?:zwischenablage|clipboard)/i);
+      const textToCopy = (copyMatch?.[1] || cleanMsg).trim();
+      actions.unshift({
+        type: 'computer_control',
+        title: 'In Zwischenablage kopieren',
+        description: 'Kopiert Text in die Computer-Zwischenablage',
+        payload: { action: 'clipboard_copy', text: textToCopy },
+      });
+    } else if (/\b(?:systeminfo|systemstatus|pc\s+status|computer\s+status)\b/i.test(cleanMsg)) {
+      actions.unshift({
+        type: 'computer_control',
+        title: 'Systemstatus prüfen',
+        description: 'Liest aktuelle Computer-Daten aus',
+        payload: { action: 'system_info' },
+      });
+    } else if (
+      /\b(?:doppelklick|rechtsklick|linksklick|mausklick|klick(?:e|en)?\s+(?:links|rechts|mit\s+der\s+maus|auf\s+.+)|(?:drück|klick)\s+(?:auf\s+)?die\s+maus)\b/i.test(
+        cleanMsg
+      )
+    ) {
+      const isRight = /\brechts/i.test(cleanMsg);
+      const isDouble = /\bdoppel/i.test(cleanMsg);
+      const clickTargetMatch = cleanMsg.match(/\bklick(?:e|en)?\s+auf\s+["„]?([^"“]+?)["“]?\s*$/i);
+      const targetLabel =
+        clickTargetMatch?.[1] && !/^(?:die\s+maus|links|rechts)$/i.test(clickTargetMatch[1].trim())
+          ? clickTargetMatch[1].trim()
+          : undefined;
+      actions.unshift({
+        type: 'computer_control',
+        title: 'Mausklick',
+        description: isRight ? 'Rechtsklick' : isDouble ? 'Doppelklick' : 'Linksklick',
+        payload: {
+          action: 'mouse_click',
+          button: isRight ? 'right' : 'left',
+          doubleClick: isDouble,
+          ...(targetLabel ? { target: targetLabel } : {}),
+        },
+      });
+    } else if (
+      /\b(?:ganzen?\s+(?:computer|pc)|kompletten?\s+(?:computer|pc)|meinen?\s+(?:computer|pc)\s+steuern|(?:mauspad|mousepad|touchpad|trackpad)(?:\s*-?\s*zeiger)?\s+steuern)\b/i.test(
+        cleanMsg
+      ) &&
+      !/\b(?:links|rechts|oben|hoch|unten|runter|mitte|zentrum|klick|öffne|starte|geh\s+auf|programm|website|schreib)\b/i.test(
+        cleanMsg
+      )
+    ) {
+      actions.unshift({
+        type: 'computer_control',
+        title: 'Mauspad & Computer-Steuerung',
+        description: 'Steuert Zeiger und Computer',
+        payload: { action: 'mouse_move', xPercent: 54, yPercent: 48, smooth: true },
+      });
+    } else if (
+      /\b(?:maus|mauspad|mousepad|touchpad|trackpad|maus-?pad|mause?\s*-?\s*zeiger|mauszeiger|cursor|zeiger)\b/i.test(
+        cleanMsg
+      ) &&
+      /\b(?:links|rechts|oben|hoch|unten|runter|mitte|zentrum|taskleiste|ecke|beweg|führ|zieh|schieb|geh|fahr|steuer|position|weiter|x|y|\d+)\b/i.test(
+        cleanMsg
+      )
+    ) {
+      const coordMatch = cleanMsg.match(/(\d{2,4})\s*[,;/x\s]+\s*(\d{2,4})/);
+      const isCenter = /\b(?:mitte|zentrum)\b/i.test(cleanMsg);
+      const isTaskbar = /\btaskleiste\b/i.test(cleanMsg);
+      const hasOben = /\b(?:oben|hoch)\b/i.test(cleanMsg);
+      const hasUnten = /\b(?:unten|runter)\b/i.test(cleanMsg);
+      const hasLinks = /\blinks\b/i.test(cleanMsg);
+      const hasRechts = /\brechts\b/i.test(cleanMsg);
+      const dist = /\b(?:weit|viel|ganz|stark)\b/i.test(cleanMsg)
+        ? 420
+        : /\b(?:bisschen|etwas|leicht|kurz|klein)\b/i.test(cleanMsg)
+          ? 110
+          : 220;
+
+      const mousePayload: Record<string, any> = { action: 'mouse_move', smooth: true, distance: dist };
+      if (coordMatch) {
+        mousePayload.x = Number(coordMatch[1]);
+        mousePayload.y = Number(coordMatch[2]);
+      } else if (isTaskbar) {
+        mousePayload.xPercent = 50;
+        mousePayload.yPercent = 97;
+        mousePayload.target = 'taskleiste';
+      } else if (isCenter) {
+        mousePayload.xPercent = 50;
+        mousePayload.yPercent = 50;
+        mousePayload.target = 'mitte';
+      } else if ((hasOben || hasUnten) && (hasLinks || hasRechts)) {
+        mousePayload.xPercent = hasLinks ? 12 : 88;
+        mousePayload.yPercent = hasOben ? 12 : 88;
+        mousePayload.target = `${hasOben ? 'oben' : 'unten'} ${hasLinks ? 'links' : 'rechts'}`;
+      } else if (hasLinks) {
+        mousePayload.direction = 'left';
+      } else if (hasRechts) {
+        mousePayload.direction = 'right';
+      } else if (hasOben) {
+        mousePayload.direction = 'up';
+      } else if (hasUnten) {
+        mousePayload.direction = 'down';
+      } else {
+        mousePayload.direction = 'right';
+      }
+
+      actions.unshift({
+        type: 'computer_control',
+        title: 'Mauspad / Zeiger bewegen',
+        description: 'Bewegt den Mauszeiger',
+        payload: mousePayload,
+      });
+    } else if (
+      /\b(?:neuer\s+tab|neuen\s+tab|tab\s+öffnen|öffne\s+(?:einen\s+)?(?:neuen\s+)?tab)\b/i.test(
+        cleanMsg
+      )
+    ) {
+      const tabMatch = cleanMsg.match(
+        /(?:tab\s+(?:mit|für|zu|auf)|öffne\s+(?:einen\s+)?(?:neuen\s+)?tab\s+(?:mit|für|zu)?)\s+(.+)$/i
+      );
+      const target = (tabMatch?.[1] || 'Google').trim();
+      actions.unshift({
+        type: 'computer_control',
+        title: `Tab öffnen: ${target}`,
+        description: `Öffnet einen Browser-Tab mit ${target}`,
+        payload: {
+          action: 'open_tab',
+          target,
+          url: /^[a-z0-9.-]+\.[a-z]{2,}/i.test(target)
+            ? `https://${target.replace(/^https?:\/\//i, '')}`
+            : undefined,
+        },
+      });
+    } else if (
+      /^(?:jarvis\s*,?\s*)?(?:bitte\s+)?(?:schreib(?:e|en)?|tipp(?:e|en)?|trag(?:e|en)?|gib)\s+(?:direkt\s+|mal\s+)?(?:in|bei|auf)\s+(?:das\s+|den\s+|die\s+)?([a-z0-9äöüß._-]+(?:\s+[a-z0-9äöüß._-]+)?)\s*[:,-]?\s+["„]?(.+?)["“]?(?:\s+(?:ein|hin|rein))?\s*$/i.test(
+        cleanMsg
+      ) ||
+      /^(?:jarvis\s*,?\s*)?(?:bitte\s+)?(?:schreib(?:e|en)?|tipp(?:e|en)?|trag(?:e|en)?|gib)\s+["„](.+?)["“]\s+(?:direkt\s+)?(?:in|bei|auf)\s+(?:das\s+|den\s+|die\s+)?([a-z0-9äöüß._-]+(?:\s+[a-z0-9äöüß._-]+)?)\s*(?:ein|hin|rein)?\s*$/i.test(
+        cleanMsg
+      )
+    ) {
+      const inAppMatch =
+        cleanMsg.match(
+          /^(?:jarvis\s*,?\s*)?(?:bitte\s+)?(?:schreib(?:e|en)?|tipp(?:e|en)?|trag(?:e|en)?|gib)\s+(?:direkt\s+|mal\s+)?(?:in|bei|auf)\s+(?:das\s+|den\s+|die\s+)?([a-z0-9äöüß._-]+(?:\s+[a-z0-9äöüß._-]+)?)\s*[:,-]?\s+["„]?(.+?)["“]?(?:\s+(?:ein|hin|rein))?\s*$/i
+        ) ||
+        cleanMsg.match(
+          /^(?:jarvis\s*,?\s*)?(?:bitte\s+)?(?:schreib(?:e|en)?|tipp(?:e|en)?|trag(?:e|en)?|gib)\s+["„](.+?)["“]\s+(?:direkt\s+)?(?:in|bei|auf)\s+(?:das\s+|den\s+|die\s+)?([a-z0-9äöüß._-]+(?:\s+[a-z0-9äöüß._-]+)?)\s*(?:ein|hin|rein)?\s*$/i
+        );
+      if (inAppMatch) {
+        const quotedFirst = Boolean(cleanMsg.match(/^(?:jarvis\s*,?\s*)?(?:bitte\s+)?(?:schreib(?:e|en)?|tipp(?:e|en)?|trag(?:e|en)?|gib)\s+["„]/i));
+        const targetApp = (quotedFirst ? inAppMatch[2] : inAppMatch[1]).trim();
+        const candidateText = (quotedFirst ? inAppMatch[1] : inAppMatch[2]).trim();
+        const isBlockedDomain = /\b(?:google\s*kalender|kalender|termine?|aufgaben?|e-?mail|postfach|bauplan)\b/i.test(
+          targetApp
+        );
+        const isCreativeCompose =
+          /^(?:einen?\s+(?:kurzen?\s+|langen?\s+)?(?:brief|text|aufsatz|essay|bericht|geschichte|gedicht|artikel|antrag|bewerbung|zusammenfassung|nachricht)|mir\s+einen?|etwas\s+über|was\s+über)/i.test(
+            candidateText
+          );
+        if (candidateText && !isCreativeCompose && !isBlockedDomain) {
+          actions.unshift({
+            type: 'computer_control',
+            title: `In ${targetApp} schreiben`,
+            description: candidateText.slice(0, 60),
+            payload: {
+              action: 'type_text',
+              targetApp,
+              text: candidateText,
+              submit: /\b(?:und\s+drück\s+enter|mit\s+enter|absenden|abschicken)\b/i.test(cleanMsg),
+            },
+          });
+        }
+      }
+    } else if (
+      !/\b(?:termin|e-?mail|aufgabe|notiz|website|webseite|bauplan|kalender)\b/i.test(cleanMsg) &&
+      /\b(?:gib\s+.+\s+ein|tipp(?:e|en)?\s+.+|schreib(?:e|en)?\s+(?:hier\s+)?.+\s+(?:ein|hin|rein|überall|auf\s+dem\s+computer|auf\s+den\s+bildschirm|am\s+pc))\b/i.test(
+        cleanMsg
+      )
+    ) {
+      const typeMatch =
+        cleanMsg.match(/\bgib\s+["„]?(.+?)["“]?\s+ein(?:\s+und\s+drück\s+enter)?\s*$/i) ||
+        cleanMsg.match(
+          /\b(?:tipp(?:e)?|schreib(?:e)?)\s+(?:hier\s+)?["„]?(.+?)["“]?(?:\s+(?:ein|hin|rein|überall|auf\s+dem\s+computer|auf\s+den\s+bildschirm|am\s+pc))+\s*$/i
+        ) ||
+        cleanMsg.match(/\b(?:tipp(?:e)?|schreib(?:e)?)\s+["„]?(.+?)["“]?\s*$/i);
+      const textToType = (typeMatch?.[1] || '').trim();
+      const isCreativeCompose =
+        /^(?:einen?\s+(?:kurzen?\s+|langen?\s+)?(?:brief|text|aufsatz|essay|bericht|geschichte|gedicht|artikel|antrag|bewerbung|zusammenfassung|nachricht)|etwas\s+über)/i.test(
+          textToType
+        );
+      if (textToType && !isCreativeCompose) {
+        actions.unshift({
+          type: 'computer_control',
+          title: 'Text eingeben',
+          description: textToType.slice(0, 60),
+          payload: {
+            action: 'type_text',
+            text: textToType,
+            submit: /\b(?:und\s+drück\s+enter|mit\s+enter|absenden|abschicken)\b/i.test(cleanMsg),
+          },
+        });
+      }
+    } else if (
+      /\bdrück(?:e|en)?\s+(enter|tab|escape|esc|leertaste|backspace|windows(?:-?taste)?|win(?:\s*\+\s*[a-z0-9]+)?|f[1-9]|f1[0-2]|druck|printscreen|strg\s*\+\s*(?:shift\s*\+\s*)?[a-z0-9]+|ctrl\s*\+\s*(?:shift\s*\+\s*)?[a-z0-9]+|alt\s*\+\s*(?:tab|f4))\b/i.test(
+        cleanMsg
+      )
+    ) {
+      const keyMatch = cleanMsg.match(
+        /\bdrück(?:e|en)?\s+(enter|tab|escape|esc|leertaste|backspace|windows(?:-?taste)?|win(?:\s*\+\s*[a-z0-9]+)?|f[1-9]|f1[0-2]|druck|printscreen|strg\s*\+\s*(?:shift\s*\+\s*)?[a-z0-9]+|ctrl\s*\+\s*(?:shift\s*\+\s*)?[a-z0-9]+|alt\s*\+\s*(?:tab|f4))\b/i
+      );
+      if (keyMatch?.[1]) {
+        const cleanKey = keyMatch[1]
+          .replace(/^windows(?:-?taste)?$/i, 'win')
+          .replace(/\s+/g, '');
+        actions.unshift({
+          type: 'computer_control',
+          title: `Taste ${cleanKey} drücken`,
+          description: 'Sendet Tastaturbefehl an deinen Computer',
+          payload: { action: 'press_key', key: cleanKey },
+        });
+      }
+    } else if (
+      /\b(?:lautstärke|ton)\s+(?:auf|zu)\s+(\d{1,3})\s*(?:%|prozent)?\b/i.test(cleanMsg) ||
+      /\b(?:stell|mach|setz)(?:e)?\s+(?:die\s+)?lautstärke\s+(?:auf\s+)?(\d{1,3})\s*(?:%|prozent)?\b/i.test(
+        cleanMsg
+      )
+    ) {
+      const lvlMatch = cleanMsg.match(/(\d{1,3})\s*(?:%|prozent)?/);
+      const lvl = Math.max(0, Math.min(100, Number(lvlMatch?.[1] ?? 50)));
+      actions.unshift({
+        type: 'computer_control',
+        title: `Lautstärke auf ${lvl}%`,
+        description: `Stellt die Computer-Lautstärke auf ${lvl}%`,
+        payload: { action: 'volume', level: lvl },
+      });
+    } else if (
+      /\b(?:mach\s+(?:den\s+computer\s+|ton\s+)?(?:lauter|leiser)|computer\s+(?:lauter|leiser)|ton\s+aus|stumm\s+schalten|ton\s+(?:wieder\s+)?an)\b/i.test(
+        cleanMsg
+      )
+    ) {
+      const volumeAction = /\blauter\b/i.test(cleanMsg)
+        ? 'up'
+        : /\bleiser\b/i.test(cleanMsg)
+          ? 'down'
+          : /\bwieder\s+an|ton\s+an\b/i.test(cleanMsg)
+            ? 'unmute'
+            : 'mute';
+      actions.unshift({
+        type: 'computer_control',
+        title: 'Lautstärke regeln',
+        description: `Computer-Lautstärke (${volumeAction})`,
+        payload: { action: 'volume', volumeAction },
+      });
+    } else if (
+      /\b(?:helligkeit\s+(?:höher|hoch|heller|dunkler|runter|niedriger)|(?:bildschirm|monitor)\s+(?:heller|dunkler)|helligkeit\s+(?:auf\s+)?\d{1,3}\s*(?:%|prozent)?)\b/i.test(
+        cleanMsg
+      )
+    ) {
+      const bMatch = cleanMsg.match(/(\d{1,3})\s*(?:%|prozent)?/);
+      const sysAct = bMatch
+        ? 'brightness_set'
+        : /\b(?:höher|hoch|heller)\b/i.test(cleanMsg)
+          ? 'brightness_up'
+          : 'brightness_down';
+      actions.unshift({
+        type: 'computer_control',
+        title: 'Bildschirmhelligkeit anpassen',
+        description: 'Regelt die Monitorhelligkeit',
+        payload: {
+          action: 'system_control',
+          systemAction: sysAct,
+          ...(bMatch ? { level: Math.max(5, Math.min(100, Number(bMatch[1]))) } : {}),
+        },
+      });
+    } else if (
+      /\b(?:dark\s*mode|dunkelmodus|light\s*mode|hellmodus)\b/i.test(cleanMsg) &&
+      /\b(?:an|ein|aktivier|stell|mach|wechsel|schalt)\b/i.test(cleanMsg)
+    ) {
+      const isDark = /\b(?:dark\s*mode|dunkelmodus)\b/i.test(cleanMsg);
+      actions.unshift({
+        type: 'computer_control',
+        title: isDark ? 'Dark Mode aktivieren' : 'Light Mode aktivieren',
+        description: 'Schaltet das Windows-Design um',
+        payload: { action: 'system_control', systemAction: isDark ? 'dark_mode' : 'light_mode' },
+      });
+    } else if (
+      /\b(?:(?:pc|computer|bildschirm|windows)\s+sperren|sperr(?:e)?\s+(?:den\s+)?(?:pc|computer|bildschirm)|ruhezustand|energiesparmodus|schlafmodus|(?:pc|computer)\s+(?:herunterfahren|ausschalten|runterfahren)|(?:pc|computer)\s+neu\s*starten|herunterfahren\s+abbrechen|papierkorb\s+leeren|wlan\s*-?\s*einstellungen|bluetooth\s*-?\s*einstellungen|sound\s*-?\s*einstellungen|anzeige\s*-?\s*einstellungen|task\s*-?\s*manager)\b/i.test(
+        cleanMsg
+      )
+    ) {
+      const sysAction = /\bsperr/i.test(cleanMsg)
+        ? 'lock'
+        : /\b(?:ruhezustand|energiesparmodus|schlafmodus)\b/i.test(cleanMsg)
+          ? 'sleep'
+          : /\babbrechen\b/i.test(cleanMsg)
+            ? 'cancel_shutdown'
+            : /\b(?:herunterfahren|ausschalten|runterfahren)\b/i.test(cleanMsg)
+              ? 'shutdown'
+              : /\bneu\s*starten\b/i.test(cleanMsg)
+                ? 'restart'
+                : /\bpapierkorb\s+leeren\b/i.test(cleanMsg)
+                  ? 'empty_recycle_bin'
+                  : /\bwlan\b/i.test(cleanMsg)
+                    ? 'wifi_settings'
+                    : /\bbluetooth\b/i.test(cleanMsg)
+                      ? 'bluetooth_settings'
+                      : /\bsound\b/i.test(cleanMsg)
+                        ? 'sound_settings'
+                        : /\banzeige\b/i.test(cleanMsg)
+                          ? 'display_settings'
+                          : 'task_manager';
+      actions.unshift({
+        type: 'computer_control',
+        title: 'Systemsteuerung ausführen',
+        description: `Führt ${sysAction} auf deinem PC aus`,
+        payload: { action: 'system_control', systemAction: sysAction },
+      });
+    } else if (/\b(?:welche\s+fenster|offene\s+fenster|alle\s+offenen\s+programme)\b/i.test(cleanMsg)) {
+      actions.unshift({
+        type: 'computer_control',
+        title: 'Offene Fenster abrufen',
+        description: 'Listet laufende Fenster auf deinem PC auf',
+        payload: { action: 'list_windows' },
+      });
+    } else if (
+      /\b(?:zeig(?:e)?\s+(?:den\s+|meinen\s+)?desktop|alle\s+fenster\s+minimieren|fenster\s+wechseln|alt\s*\+\s*tab)\b/i.test(
+        cleanMsg
+      ) ||
+      /\b(?:minimier(?:e|en)?|maximier(?:e|en)?|schließ(?:e|en)?|beende|fokussier(?:e|en)?|hol(?:e)?\s+in\s+den\s+vordergrund|dock(?:e)?)\s+(?:das\s+fenster\s+|fenster\s+)?([a-z0-9äöüß._-]{2,24})\b/i.test(
+        cleanMsg
+      )
+    ) {
+      if (/\b(?:zeig(?:e)?\s+(?:den\s+|meinen\s+)?desktop|alle\s+fenster\s+minimieren)\b/i.test(cleanMsg)) {
+        actions.unshift({
+          type: 'computer_control',
+          title: 'Desktop anzeigen',
+          description: 'Minimiert alle Fenster und zeigt den Desktop',
+          payload: { action: 'window_control', windowAction: 'show_desktop' },
+        });
+      } else if (/\b(?:fenster\s+wechseln|alt\s*\+\s*tab)\b/i.test(cleanMsg)) {
+        actions.unshift({
+          type: 'computer_control',
+          title: 'Fenster wechseln',
+          description: 'Wechselt zum nächsten Fenster',
+          payload: { action: 'window_control', windowAction: 'switch' },
+        });
+      } else {
+        const winMatch = cleanMsg.match(
+          /\b(?:minimier(?:e|en)?|maximier(?:e|en)?|schließ(?:e|en)?|beende|fokussier(?:e|en)?|hol(?:e)?\s+in\s+den\s+vordergrund|dock(?:e)?)\s+(?:das\s+fenster\s+|fenster\s+)?([a-z0-9äöüß._-]{2,24})\b/i
+        );
+        const wApp = winMatch?.[1]?.trim();
+        const isGenericTarget = wApp && /^(?:das|die|der|es|fenster|tab)$/i.test(wApp);
+        const winAct = /\bminimier/i.test(cleanMsg)
+          ? 'minimize'
+          : /\bmaximier/i.test(cleanMsg)
+            ? 'maximize'
+            : /\b(?:schließ|beende)/i.test(cleanMsg)
+              ? 'close'
+              : /\bdock.*\blinks\b|\blinks\s+andocken/i.test(cleanMsg)
+                ? 'snap_left'
+                : /\bdock.*\brechts\b|\brechts\s+andocken/i.test(cleanMsg)
+                  ? 'snap_right'
+                  : 'focus';
+        actions.unshift({
+          type: 'computer_control',
+          title: `Fenster ${winAct}`,
+          description: wApp && !isGenericTarget ? `${winAct}: ${wApp}` : `Aktives Fenster: ${winAct}`,
+          payload: {
+            action: 'window_control',
+            windowAction: winAct,
+            ...(wApp && !isGenericTarget ? { targetApp: wApp } : {}),
+          },
+        });
+      }
+    } else if (
+      /\b(?:öffne|zeig(?:e)?)\s+(?:den\s+|meinen\s+|im\s+explorer\s+)?(downloads|desktop|dokumente|bilder|musik|videos|papierkorb)(?:\s*-?\s*ordner)?\b/i.test(
+        cleanMsg
+      )
+    ) {
+      const pMatch = cleanMsg.match(
+        /\b(downloads|desktop|dokumente|bilder|musik|videos|papierkorb)\b/i
+      );
+      if (pMatch?.[1]) {
+        actions.unshift({
+          type: 'computer_control',
+          title: `Ordner ${pMatch[1]} öffnen`,
+          description: 'Öffnet den lokalen Ordner im Explorer',
+          payload: { action: 'open_path', path: pMatch[1].toLowerCase() },
+        });
+      }
+    } else if (
+      !/\b(?:handy|android|smartphone|website\s+bauen|webseite\s+erstellen|bauplan|arsenal|waffen|iron\s*-?\s*man|chat|aufgaben?|kalender|e-?mails?|postfach|musik|zentrale)\b/i.test(
+        cleanMsg
+      ) &&
+      !isPolizeiflashReadQuery(cleanMsg) &&
+      !isHallOfArmourReadQuery(cleanMsg)
+    ) {
+      const normalizedLaunchMsg = cleanMsg.replace(
+        /\s+punkt\s+(de|com|org|net|io|tv|app|ch|at|ai|gg|eu)\b/gi,
+        '.$1'
+      );
+      const urlMatch = normalizedLaunchMsg.match(
+        /\b(?:öffne|geh(?:e)?\s+(?:auf|in|zu)|auf\s+(?:website|seite)?|besuche|ruf(?:e)?\s+(?:mal\s+)?auf|mach\s+(?:mal\s+)?auf)\s+(?:die\s+(?:website|webseite|internetseite|seite)\s+|(?:website|webseite|internetseite|seite)\s+)?((?:https?:\/\/)?[a-z0-9.-]+\.[a-z]{2,}(?:\/\S*)?)/i
+      );
+      const genericTargetMatch =
+        normalizedLaunchMsg.match(
+          /\b(?:öffne|starte|besuche|geh(?:e)?\s+(?:mal\s+)?(?:auf|in|zu)|wechsel(?:e)?\s+(?:mal\s+)?(?:auf|zu)|ruf(?:e)?\s+(?:mal\s+)?(?:auf)?|mach\s+(?:mal\s+)?auf)\s+(?:die\s+(?:website|webseite|internetseite|seite|app)|das\s+programm|der\s+browser|ein\s+programm\s+(?:wie|namens)|(?:website|webseite|internetseite|seite|programm|app))?\s*([a-z0-9äöüß._:-]+(?:\s+[a-z0-9äöüß._-]+){0,2})/i
+        ) ||
+        normalizedLaunchMsg.match(
+          /\bmach\s+(?:mal\s+)?(?:das\s+programm\s+|die\s+(?:website|webseite|app)\s+)?([a-z0-9äöüß._:-]+(?:\s+[a-z0-9äöüß._-]+){0,2})\s+auf\b/i
+        ) ||
+        normalizedLaunchMsg.match(
+          /\bauf\s+(?:die\s+(?:website|webseite|internetseite|seite|app)|das\s+programm|(?:website|webseite|internetseite|seite|programm|app)\s+)?([a-z0-9äöüß._:-]+)\s+(?:gehen|schach\s+spielen|spielen|lernen|arbeiten)\b/i
+        );
+      const searchMatch = cleanMsg.match(
+        /\b(?:suche\s+(?:auf|bei)\s+google\s+nach|google\s+nach|im\s+browser\s+suchen\s+nach)\s+(.+)$/i
+      );
+      const scrollMatch = cleanMsg.match(
+        /\bscroll(?:e|en)?\s+(hoch|runter|nach\s+oben|nach\s+unten|ganz\s+oben|ganz\s+unten)\b/i
+      );
+      const SERVER_KNOWN_WEB_URLS: Record<string, { label: string; url: string }> = {
+        lmvz: { label: 'LMVZ', url: 'https://www.lmvz.ch' },
+        lmvzch: { label: 'LMVZ', url: 'https://www.lmvz.ch' },
+        digitallmvz: { label: 'LMVZ Digital', url: 'https://digital.lmvz.ch' },
+        polizeiflash: { label: 'Polizeiflash Karte', url: 'https://polizeiflash.ch/karte/' },
+        polizeiflashch: { label: 'Polizeiflash Karte', url: 'https://polizeiflash.ch/karte/' },
+        polizeiflashkarte: { label: 'Polizeiflash Karte', url: 'https://polizeiflash.ch/karte/' },
+        polizeikarte: { label: 'Polizeiflash Karte', url: 'https://polizeiflash.ch/karte/' },
+        hallofarmour: { label: 'Hall of Armour', url: 'https://mikemarvel.wordpress.com/hall-of-armour/' },
+        hallofarmor: { label: 'Hall of Armour', url: 'https://mikemarvel.wordpress.com/hall-of-armour/' },
+        mikemarvel: { label: 'Hall of Armour', url: 'https://mikemarvel.wordpress.com/hall-of-armour/' },
+        mikemarvelhallofarmour: { label: 'Hall of Armour', url: 'https://mikemarvel.wordpress.com/hall-of-armour/' },
+        chess: { label: 'Chess.com', url: 'https://www.chess.com' },
+        chesscom: { label: 'Chess.com', url: 'https://www.chess.com' },
+        schach: { label: 'Chess.com', url: 'https://www.chess.com' },
+        lichess: { label: 'Lichess', url: 'https://lichess.org' },
+        anton: { label: 'ANTON', url: 'https://anton.app' },
+        antolin: { label: 'Antolin', url: 'https://antolin.westermann.de' },
+        kahoot: { label: 'Kahoot!', url: 'https://kahoot.it' },
+        quizlet: { label: 'Quizlet', url: 'https://quizlet.com' },
+        padlet: { label: 'Padlet', url: 'https://padlet.com' },
+        moodle: { label: 'Moodle', url: 'https://moodle.org' },
+        duolingo: { label: 'Duolingo', url: 'https://www.duolingo.com' },
+        geogebra: { label: 'GeoGebra', url: 'https://www.geogebra.org' },
+        desmos: { label: 'Desmos', url: 'https://www.desmos.com/calculator' },
+        serlo: { label: 'Serlo', url: 'https://de.serlo.org' },
+        pons: { label: 'PONS', url: 'https://de.pons.com' },
+        wolframalpha: { label: 'WolframAlpha', url: 'https://www.wolframalpha.com' },
+        youtube: { label: 'YouTube', url: 'https://www.youtube.com' },
+        google: { label: 'Google', url: 'https://www.google.com' },
+        wikipedia: { label: 'Wikipedia', url: 'https://de.wikipedia.org' },
+        github: { label: 'GitHub', url: 'https://github.com' },
+        netflix: { label: 'Netflix', url: 'https://www.netflix.com' },
+        twitch: { label: 'Twitch', url: 'https://www.twitch.tv' },
+        chatgpt: { label: 'ChatGPT', url: 'https://chatgpt.com' },
+      };
+
+      if (urlMatch) {
+        const rawUrl = urlMatch[1].trim();
+        const fullUrl = /^https?:\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`;
+        actions.unshift({
+          type: 'computer_control',
+          title: `Website öffnen: ${rawUrl}`,
+          description: `Öffnet ${rawUrl} direkt`,
+          payload: { action: 'open_tab', url: fullUrl, target: rawUrl },
+        });
+      } else if (searchMatch) {
+        actions.unshift({
+          type: 'computer_control',
+          title: 'Websuche im Browser',
+          description: searchMatch[1].trim(),
+          payload: { action: 'search_web', query: searchMatch[1].trim() },
+        });
+      } else if (scrollMatch) {
+        const dirWord = scrollMatch[1].toLowerCase();
+        const direction = dirWord.includes('ganz oben')
+          ? 'top'
+          : dirWord.includes('ganz unten')
+            ? 'bottom'
+            : dirWord.includes('oben') || dirWord.includes('hoch')
+              ? 'up'
+              : 'down';
+        actions.unshift({
+          type: 'computer_control',
+          title: 'Bildlauf',
+          description: 'Scrollt auf der Seite',
+          payload: { action: 'scroll', direction },
+        });
+      } else if (genericTargetMatch?.[1]) {
+        const extracted = genericTargetMatch[1]
+          .replace(/\b(?:einfach|direkt|sofort|mal|auf|bitte)\b/gi, ' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+        const knownKey = extracted.toLowerCase().replace(/[^a-z0-9äöüß]+/gi, '');
+        const knownWeb = SERVER_KNOWN_WEB_URLS[knownKey];
+        if (knownWeb) {
+          actions.unshift({
+            type: 'computer_control',
+            title: `${knownWeb.label} direkt öffnen`,
+            description: `Öffnet ${knownWeb.label} direkt`,
+            payload: {
+              action: 'open_tab',
+              target: knownWeb.label,
+              url: knownWeb.url,
+            },
+          });
+        } else if (
+          extracted &&
+          !/^(?:einen?|eine|mein|meinen|mir|das|die|der|etwas|was|irgendein|irgend\s+ein|programm|website|webseite|seite|tab)$/i.test(
+            extracted
+          )
+        ) {
+          const isExplicitSite = /\b(?:website|webseite|internetseite|seite)\b/i.test(cleanMsg);
+          actions.unshift({
+            type: 'computer_control',
+            title: `${extracted} öffnen`,
+            description: isExplicitSite
+              ? `Öffnet Website ${extracted}`
+              : `Startet oder wechselt zu ${extracted}`,
+            payload: {
+              action: isExplicitSite ? 'open_tab' : 'launch_app',
+              appName: extracted,
+              target: extracted,
+            },
+          });
+        }
+      }
+    }
+  }
+
+  if (
+    !actions.some((a) => a?.type === 'create_blueprint') &&
+    /\b(?:baupl[aä]n(?:e|en)?|konstruktionsplan|explosionszeichnung|schaltplan|grundriss|bauanleitung\s*(?:bild|zeichnung)|(?:bild|zeichnung).*wie\s+man.*(?:baut|macht|herstellt))\b/i.test(
+      cleanMsg
+    )
+  ) {
+    actions.unshift({
+      type: 'create_blueprint',
+      title: 'Bauplan erstellen',
+      description: 'Zeichnet ein detailliertes technisches Bauplan-Bild mit Bauschritten.',
+      payload: { prompt: cleanMsg, title: 'Technischer Bauplan', isUpdate: false },
+    });
+  }
+
+  const isWebsiteOpenOnlyMsg =
+    (/\b(?:öffne|geh(?:e)?\s+auf|besuche|ruf(?:e)?\s+auf|direkt\s+öffnen|websiten?\s+(?:direkt\s+)?öffnen)\b/i.test(
+      cleanMsg
+    ) ||
+      /\b[a-z0-9.-]+\.(?:de|com|org|net|io|tv|app|ch|at|ai|gg|eu)\b/i.test(cleanMsg)) &&
+    !/\b(?:erstelle?|erzeuge?|bau(?:e|en)?|programmier(?:e|en)?|designe?|entwirf|entwerfe|generier(?:e|en)?|gestalt(?:e|en)?|kreier(?:e|en)?)\b/i.test(
+      cleanMsg
+    );
+
+  if (
+    !actions.some((a) => a?.type === 'build_website') &&
+    !actions.some((a) => a?.type === 'computer_control') &&
+    !isWebsiteOpenOnlyMsg &&
+    (/\b(?:website|webseite|web-?seite|homepage|landingpage|web-?app|internetseite)\b/i.test(cleanMsg) ||
+      (activeWebsiteContext &&
+        /\b(?:größer|grösser|umfangreicher|futuristischer|schlichter|mb|kb|megabyte|kilobyte)\b/i.test(cleanMsg)))
+  ) {
+    actions.unshift({
+      type: 'build_website',
+      title: activeWebsiteContext ? 'Website aktualisieren' : 'Website erstellen',
+      description: 'Startet die Website-Erstellung mit den gewünschten Vorgaben.',
+      payload: {
+        prompt: cleanMsg,
+        title: activeWebsiteContext?.title || 'Website',
+        isUpdate: Boolean(activeWebsiteContext),
+      },
+    });
+  }
+}
+
+function shouldEnableLiveTools(_message: string, _activeWebsiteContext: any): boolean {
+  // Always keep Jarvis tools enabled in Live chat so Gemini never assumes it lacks system/calendar/vision capabilities
+  return true;
 }
 
 function sanitizeImageBase64(raw: unknown): string | undefined {
@@ -2292,6 +4753,10 @@ app.post('/api/gemini/chat', async (req, res) => {
     const needsWebSearch = needsLiveWebSearch(message, compactHistory, activeWebsiteContext);
 
     if (!isSystemEvent && !needsComplexWorkspaceAction && !needsWebSearch) {
+      const [polizeiflashContextText, hallOfArmourContextText] = await Promise.all([
+        buildPolizeiflashPromptContextBlock(message),
+        buildHallOfArmourPromptContextBlock(message),
+      ]);
       const { liveInstruction, livePrompt } = buildLivePromptContext({
         message,
         compactHistory,
@@ -2303,6 +4768,8 @@ app.post('/api/gemini/chat', async (req, res) => {
         memories,
         hasCameraImage: Boolean(imageBase64),
         hasScreenImage: Boolean(screenImageBase64),
+        polizeiflashContextText,
+        hallOfArmourContextText,
       });
       const enableTools = shouldEnableLiveTools(message, activeWebsiteContext);
       const liveResult = await askJarvisViaLiveApi({
@@ -2315,7 +4782,16 @@ app.post('/api/gemini/chat', async (req, res) => {
         screenImageBase64,
       });
       if (liveResult && (liveResult.text || liveResult.suggestedActions.length > 0)) {
-        const finalText = liveResult.text || resolveToolActionFallbackText(liveResult.suggestedActions, personality.formality);
+        ensureExplicitJarvisActions({
+          message,
+          actions: liveResult.suggestedActions,
+          hasCameraImage: Boolean(imageBase64),
+          hasScreenImage: Boolean(screenImageBase64),
+          activeWebsiteContext,
+          history: compactHistory,
+        });
+        const rawText = liveResult.text || resolveToolActionFallbackText(liveResult.suggestedActions, personality.formality);
+        const finalText = sanitizeComputerActionReplyText(rawText, liveResult.suggestedActions);
         return res.json({
           reply: finalText,
           speechText: finalText,
@@ -2423,6 +4899,10 @@ app.post('/api/gemini/chat-stream', async (req, res) => {
     const needsWebSearch = needsLiveWebSearch(message, compactHistory, activeWebsiteContext);
 
     if (!isSystemEvent && !needsComplexWorkspaceAction && !needsWebSearch) {
+      const [polizeiflashContextText, hallOfArmourContextText] = await Promise.all([
+        buildPolizeiflashPromptContextBlock(message),
+        buildHallOfArmourPromptContextBlock(message),
+      ]);
       const { liveInstruction, livePrompt } = buildLivePromptContext({
         message,
         compactHistory,
@@ -2434,6 +4914,8 @@ app.post('/api/gemini/chat-stream', async (req, res) => {
         memories,
         hasCameraImage: Boolean(imageBase64),
         hasScreenImage: Boolean(screenImageBase64),
+        polizeiflashContextText,
+        hallOfArmourContextText,
       });
       const enableTools = shouldEnableLiveTools(message, activeWebsiteContext);
       const liveResult = await askJarvisViaLiveApi({
@@ -2450,8 +4932,17 @@ app.post('/api/gemini/chat-stream', async (req, res) => {
       });
       if (clientClosed || res.writableEnded) return;
       if (liveResult && (liveResult.text || liveResult.suggestedActions.length > 0)) {
-        const finalText =
+        ensureExplicitJarvisActions({
+          message,
+          actions: liveResult.suggestedActions,
+          hasCameraImage: Boolean(imageBase64),
+          hasScreenImage: Boolean(screenImageBase64),
+          activeWebsiteContext,
+          history: compactHistory,
+        });
+        const rawText =
           liveResult.text || resolveToolActionFallbackText(liveResult.suggestedActions, personality.formality);
+        const finalText = sanitizeComputerActionReplyText(rawText, liveResult.suggestedActions);
         sendSse({
           type: 'done',
           reply: finalText,
@@ -2697,10 +5188,10 @@ async function generateWebsiteViaLiveApi(params: {
     };
 
     timer = setTimeout(() => {
-      finish(new Error(`ETIMEDOUT: gemini-3.8-live deliver_website exceeded ${timeoutMs}ms`));
+      finish(new Error(`ETIMEDOUT: Live API deliver_website exceeded ${timeoutMs}ms`));
     }, timeoutMs);
 
-    ai.live
+    liveAi.live
       .connect({
         model: 'gemini-3.8-live',
         config: {
@@ -2718,7 +5209,7 @@ async function generateWebsiteViaLiveApi(params: {
                       title: { type: Type.STRING, description: 'Prägnanter Titel (2-4 Wörter)' },
                       summary: { type: Type.STRING, description: '1-2 kurze Sätze über die Website ohne Markdown' },
                       speechText: { type: Type.STRING, description: '1 kurzer deutscher Bestätigungssatz ohne Ziffern' },
-                      html: { type: Type.STRING, description: 'Vollständiges <!DOCTYPE html> Dokument mit Tailwind CSS CDN, Inline-SVGs und funktionierendem JavaScript bis </html>' },
+                      html: { type: Type.STRING, description: 'Großes, farbiges, vollständiges <!DOCTYPE html> Dokument mit Tailwind CSS CDN, Google Fonts, kunstvollen Inline-SVGs, Animationen und funktionierendem JavaScript bis </html>' },
                     },
                     required: ['title', 'summary', 'html'],
                   },
@@ -2772,7 +5263,10 @@ async function generateWebsiteViaLiveApi(params: {
           return;
         }
         session = liveSession;
-        liveSession.sendRealtimeInput({ text: userContent });
+        liveSession.sendClientContent({
+          turns: [{ role: 'user', parts: [{ text: userContent }] }],
+          turnComplete: true,
+        });
       })
       .catch((err) => finish(err));
   });
@@ -2831,10 +5325,10 @@ Erstelle im Tool-Aufruf "deliver_blueprint":
     };
 
     timer = setTimeout(() => {
-      finish(new Error(`ETIMEDOUT: gemini-3.8-live deliver_blueprint exceeded ${timeoutMs}ms`));
+      finish(new Error(`ETIMEDOUT: Live API deliver_blueprint exceeded ${timeoutMs}ms`));
     }, timeoutMs);
 
-    ai.live
+    liveAi.live
       .connect({
         model: 'gemini-3.8-live',
         config: {
@@ -2941,7 +5435,10 @@ Erstelle im Tool-Aufruf "deliver_blueprint":
           return;
         }
         session = liveSession;
-        liveSession.sendRealtimeInput({ text: userContent });
+        liveSession.sendClientContent({
+          turns: [{ role: 'user', parts: [{ text: userContent }] }],
+          turnComplete: true,
+        });
       })
       .catch((err) => finish(err));
   });
@@ -2964,7 +5461,7 @@ app.post('/api/gemini/generate-website', async (req, res) => {
 
   const scaleSpec = parseRequestedWebsiteScale(prompt);
   const cleanPreviousHtml = stripJarvisPayloadBlock(previousHtml);
-  const estimatedTargetChars = scaleSpec.wantsLarger ? 18000 : 8200;
+  const estimatedTargetChars = scaleSpec.wantsLarger ? 32000 : 22000;
 
   let clientClosed = false;
   if (wantsStream) {
@@ -3012,44 +5509,72 @@ app.post('/api/gemini/generate-website', async (req, res) => {
 
   try {
     const scopeDirective = scaleSpec.wantsLarger
-      ? `Umfang: ERWEITERT & GROSS (~450–750 Zeilen, 7–9 klar gegliederte Sektionen, ausführliche interaktive Module, Filter, Detailansichten, Rechner/Dashboard-Karten und reichhaltige Inline-SVG/Canvas-Visualisierungen).`
-      : `Umfang: Kompakt & präzise (~240–400 Zeilen, 4–6 klare Sektionen).`;
+      ? `Umfang: EXTRA GROSS & FLAGSHIP (~800–1300 Zeilen HTML/CSS/JS, 9–12 reichhaltige, abwechslungsreich gestaltete Sektionen, ausführliche interaktive Module, Katalog mit Filter/Suche/Favoriten/Detail-Modal, Warenkorb-/Konfigurator-Drawer oder Live-Rechner, Review-Carousel, FAQ-Akkordeon, animierte Scroll-Reveals und große, detailreiche Inline-SVG-Illustrationen & Canvas-Grafiken).`
+      : `Umfang: GROSS, REICHHALTIG & BEEINDRUCKEND (~550–900 Zeilen HTML/CSS/JS, 7–9 liebevoll gestaltete Sektionen, mehrere echte interaktive Features wie Filter/Suche/Modal/Rechner/Drawer, Carousel, FAQ-Akkordeon und kunstvolle Inline-SVG-Illustrationen).`;
 
     const websiteArchitectInstruction = `
-Du bist ein Principal Frontend-Architekt. Verwandle den Wunsch des Nutzers in eine vollständige, bugfreie und interaktive Single-File-HTML5-Website oder Web-App.
+Du bist ein preisgekrönter Creative Director und Principal Frontend-Architekt (Awwwards-/CSS-Design-Awards-Niveau). Verwandle den Wunsch des Nutzers in eine außergewöhnlich schöne, farbenfrohe, große, bugfreie und hochinteraktive Single-File-HTML5-Website oder Web-App.
 ${scopeDirective}
 
 ### AUSGABEFORMAT (STRIKT EINHALTEN)
-Antworte AUSSCHLIESSLICH mit dem kompakten Metadaten-Block gefolgt vom vollständigen HTML5-Dokument (KEINE Markdown-Backticks):
+Antworte AUSSCHLIESSLICH mit dem kompakten Metadaten-Block gefolgt vom vollständigen HTML5-Dokument (KEINE Markdown-Backticks, KEIN Text davor oder danach):
 
 <JARVIS_META>
-{"title":"Prägnanter Titel (2-4 Wörter)","summary":"1-2 Sätze ohne Markdown über die Website.","speechText":"1 kurzer Satz auf Deutsch ohne Markdown und ohne Ziffern."}
+{"title":"Prägnanter Titel (2-4 Wörter)","summary":"1-2 lebendige Sätze ohne Markdown über Design, Farben und Funktionen der Website.","speechText":"1 kurzer Satz auf Deutsch ohne Markdown und ohne Ziffern."}
 </JARVIS_META>
 <!DOCTYPE html>
 <html lang="de">
 ... vollständiger Code bis </html> ...
 
-### ARCHITEKTUR- & DESIGN-REGELN (FUTURISTISCH & SCHLICHT)
-1. **Setup**: \`<!DOCTYPE html><html lang="de">\`, \`<meta charset="UTF-8">\`, \`<meta name="viewport" content="width=device-width, initial-scale=1.0">\`, \`<title>\`, \`<script src="https://cdn.tailwindcss.com"></script>\` + präzise Google Fonts (\`Space Grotesk\` + \`Plus Jakarta Sans\` + \`JetBrains Mono\`; KEIN \`Inter\`/\`Roboto\`).
-2. **Ästhetik (Hochmodern Futuristisch & Schlicht)**:
-   - Tiefe Obsidian-/Mitternachtsflächen (\`#020617\`, \`#060b18\`, \`#0b1224\`), feine 1px-Glas-Haarlinien (\`border-white/10\` / \`border-blue-500/20\`), präzise Tiefblau-/Eisblau-Lichtakzente (\`#1d4ed8\`, \`#3b82f6\`, \`#38bdf8\`), subtile radiale Hintergrund-Tiefe, großzügiger Weißraum.
-   - KEINE überladene Neon-Überflutung, KEINE Pill-Badge-Flut, KEINE \`border-l-4\` Akzentbalken, KEIN "Lorem ipsum", KEINE \`unsplash.com\`/\`picsum.photos\`/\`placeholder.com\` URLs. Alle Kennzahlen & Telemetrie-Werte mit \`tabular-nums\`.
-3. **Struktur & Funktion**:
-   - Einzeiliger schlichter Glas-Header (\`whitespace-nowrap shrink-0\`) mit funktionierendem Mobile-Menü.
-   - Markanter, ruhiger Hero-Bereich mit klarer geometrischer Typografie, Aktions-Buttons und einer präzisen futuristischen Inline-SVG- oder Canvas-Visualisierung.
-   - Interaktiver Hauptbereich (z.B. Bento-Grid, Live-Telemetrie, Katalog, Konfigurator oder Rechner mit JS-Daten-Array, Filter/Suche, Detail-Modal oder Warenkorb/Interaktion).
-   - Aktions-/Kontaktbereich mit echter JS-Validierung und sofortiger DOM-Rückmeldung + schlichter Footer.
-4. **Sauberes JavaScript**: Alles JS am Ende von \`<body>\` in \`(() => { ... })()\`, ausschließlich \`addEventListener\` / \`data-*\`-Delegation (KEINE Inline-\`onclick\` auf lokale Funktionen!), null-geprüfte DOM-Zugriffe.
-5. Wenn \`previousHtml\` übergeben wird: Überarbeite bzw. vergrößere gezielt die bestehende Website unter Erhalt der Kernfunktion und verfeinere sie futuristisch-schlicht.
+### FARB-, GESTALTUNGS- & ARCHITEKTUR-REGELN (FARBIG, GROSS & WUNDERSCHÖN)
+1. **Setup & Typografie**:
+   - \`<!DOCTYPE html><html lang="de">\`, \`<meta charset="UTF-8">\`, \`<meta name="viewport" content="width=device-width, initial-scale=1.0">\`, \`<title>\`, \`<script src="https://cdn.tailwindcss.com"></script>\`.
+   - Lade ausdrucksstarke, zum Thema passende Google Fonts (\`<link>\`), z. B. \`Bricolage Grotesque\`, \`Syne\`, \`Fraunces\`, \`Playfair Display\`, \`Outfit\`, \`Plus Jakarta Sans\`, \`DM Sans\` + \`JetBrains Mono\`. NIEMALS \`Inter\` oder \`Roboto\`!
+2. **Farbpalette (FARBENFROH, HARMONISCH & THEMENGERECHT — NICHT NUR DUNKELBLAU!)**:
+   - Wähle **aktiv eine ausdrucksstarke, lebendige und stimmige Farbpalette** passend zum Thema oder zu den ausdrücklich gewünschten Farben des Nutzers. Vermeide langweiliges Einheits-Schwarz/Dunkelblau, sofern der Nutzer nicht explizit "dunkel"/"cyber"/"obsidian" wünscht!
+   - Definiere alle Farben sauber als CSS-Variablen in \`:root\` (\`--bg\`, \`--surface\`, \`--surface-alt\`, \`--ink\`, \`--muted\`, \`--primary\`, \`--secondary\`, \`--accent\`, \`--hero-grad\`). Beispiele:
+     * **Eisdiele / Café / Bäckerei / Food**: Warmes Vanille-Creme (\`#fff8f1\`), Beeren-Koralle (\`#f43f5e\`), Pistazie (\`#10b981\`), Mango-Amber (\`#f59e0b\`), Espresso-Pflaume (\`#241320\`).
+     * **Natur / Reise / Wellness / Garten**: Sonnig-frisches Hell (\`#f6fbf8\`), Smaragdgrün (\`#059669\`), Ozean-Türkis (\`#0891b2\`), warmes Terrakotta (\`#f97316\`), tiefes Waldgrün (\`#0f2922\`).
+     * **Sport / Musik / Festival / Gaming / Jugend**: Kraftvolle Farbverläufe aus Königs-Indigo (\`#4f46e5\`), Magenta/Pink (\`#ec4899\`), Cyan (\`#06b6d4\`) und sonnigem Limetten-/Amber-Akzent (\`#facc15\` / \`#a3e635\`).
+     * **Kreativ / Agentur / Bildung / Kunst / Portfolio**: Strahlendes Editorial-Hell oder farbige Abschnittswechsel (Kobaltblau, Koralle, Sonnengelb, Minze, Lavendel) mit klarem Schwarz-/Anthrazit-Kontrast.
+     * **Tech / Business / SaaS**: Modernes helles Alabaster oder edles Indigo-Nachtblau mit satten Smaragd-, Violett-, Cyan- und warmen Gold-Akzenten.
+     * **Explizite Farbwünsche ("bunt", "rot", "lila", "grün", "pastell", "regenbogen", "gold", etc.)**: Setze die genannten Farben mutig, ästhetisch und mit exzellentem Lesekontrast (WCAG AA) als Hauptakteure um!
+   - Nutze **abwechslungsreiche Sektions-Hintergründe** (z. B. sanfte Farbflächen-Wechsel, organische SVG-Wellen-/Kurven-Übergänge, zarte Mesh- & Radial-Verläufe, farbig getönte Schatten), damit die gesamte lange Seite lebendig, großzügig und kuratiert wirkt.
+   - Biete nach Möglichkeit im Header einen dezenten **Hell/Dunkel- oder Farb-Stimmungs-Umschalter** (funktionsfähig per JS & CSS-Variablen!), sofern es zum Design passt.
+3. **Visuelle Brillanz & Bewegung**:
+   - Große, liebevoll komponierte **Inline-\`<svg>\`-Illustrationen**, geometrische Grafiken, Diagramme oder interaktive **HTML5-\`<canvas>\`-Szenen** (mit lebendigen Verläufen & passenden Farben — NIEMALS leere graue Kästchen, NIEMALS \`unsplash.com\`/\`picsum.photos\`/\`placeholder.com\` URLs!).
+   - Geschmeidige CSS-\`@keyframes\`-Animationen (z. B. sanftes Schweben, fließende Gradient-Akzente, zarter Puls), satte Hover-Lift-Effekte auf Karten und Buttons sowie **Scroll-Reveal-Animationen per \`IntersectionObserver\`** (mit \`prefers-reduced-motion\`-Respekt).
+   - Verzicht auf Slop: KEINE Pill-Badge-Flut, KEINE \`border-l-4\`-Seitenstreifen, KEIN "Lorem ipsum" — schreibe ausschließlich authentische, überzeugende deutsche Texte. Alle Kennzahlen & Preise mit \`tabular-nums\`.
+4. **Großzügige Multi-Sektions-Architektur (Alle Sektionen sauber & responsiv)**:
+   - **Header**: Einzeilige, gepflegte Sticky-Navigation (\`whitespace-nowrap shrink-0\`) mit eigenem SVG-Markenlogo, 4–6 Links, auffälligem CTA, ggf. Warenkorb-/Favoriten-Zähler oder Theme-Toggle + funktionierendem Mobile-Menü.
+   - **Hero**: Großzügiger, eindrucksvoller Einstieg mit mehrschichtigen Farbverläufen, markanter Display-Headline (mit geschmackvollem Gradient-Wort), klarem Untertitel, 2 Aktions-Buttons, Vertrauensleiste und großer maßgeschneiderter Inline-SVG- oder Canvas-Szene.
+   - **Kennzahlen-/Highlight-Band**: Animierte Count-up-Zahlen mit farbig abgestimmten SVG-Icons.
+   - **Interaktiver Katalog / Bento-Showcase / Galerie**: 6–9 realistische Einträge aus einem JS-Daten-Array mit funktionierenden **Kategorie-Filtern**, **Live-Suche**, optionaler **Favoriten-Funktion** und **Detail-Modal** beim Anklicken.
+   - **Interaktives Spezial-Modul passend zum Thema**: z. B. Warenkorb-/Bestell-Drawer mit Live-Gesamtpreis, Konfigurator, Preis-/Kalorien-/Budget-Rechner, interaktiver Termin-/Buchungsplaner, Quiz oder interaktive Daten-Grafik.
+   - **Story-/Vorteils-Sektionen**: Abwechslungsreiche Split-Layouts (Bild/SVG links & rechts) auf farbigen Kontrastflächen.
+   - **Pakete / Highlights / Zeitachse**: Übersichtlich strukturiert (z. B. mit Umschalter Monatlich/Jährlich oder Stufen-Auswahl).
+   - **Kundenstimmen-Carousel**: Interaktiv blätterbar (Vor/Zurück & Punkte) mit echten deutschsprachigen Bewertungen & SVG-Sternen.
+   - **FAQ-Akkordeon**: 4–6 hilfreiche Fragen mit sanfter Auf-/Zuklapp-Animation.
+   - **Farbiges CTA-Banner + validiertes Kontakt-/Anfrage-Formular**: Echte JS-Validierung, sofortige Bestätigung im DOM und elegante Toast-Meldung (KEIN \`alert()\`).
+   - **Mehrspaltiger Footer**: Markenlogo, Links, Öffnungszeiten/Adresse, Newsletter-Anmeldung mit JS-Bestätigung und Social-Icons.
+5. **Bugfreies, vollständiges JavaScript**:
+   - Alles JS am Ende von \`<body>\` in \`(() => { ... })()\`.
+   - Ausschließlich \`addEventListener\` / \`data-*\`-Delegation (KEINE Inline-\`onclick\` auf lokale Funktionen!), konsequente Null-Prüfungen, sauberes Escaping bei Benutzereingaben (\`textContent\`).
+   - **Bestell-E-Mail-Integration (PFLICHT für Shops, Warenkörbe, Buchungen & Bestellformulare)**:
+     * Wenn die App Bestellungen, Buchungen oder Checkout-Abschlüsse enthält, rufe beim erfolgreichen Absenden sofort \`if (typeof window.jarvisNotifyOrder === 'function') { window.jarvisNotifyOrder({ summary, items: [{ name, quantity, price }], total, customerName, customerEmail, customerPhone, address, note }); }\` auf (die Vorschau in J.A.R.V.I.S. öffnet daraufhin automatisch den Bestell-E-Mail-Versand von \`schankin.jonathan@gmail.com\` an \`jonathan.schankin@gmail.com\`).
+     * Zeige zusätzlich in der Bestellbestätigung einen funktionierenden \`mailto:jonathan.schankin@gmail.com\`-Link mit vorausgefülltem Betreff und Bestelldetails an, damit Bestellungen auch nach dem Download als eigenständige HTML-Datei per E-Mail weitergeleitet werden können.
+     * Sende NIEMALS Passwörter oder Kreditkartennummern über \`jarvisNotifyOrder\` oder \`mailto:\`.
+   - Schließe jede HTML-Datei vollständig mit \`</script></body></html>\` ab!
+6. Wenn \`previousHtml\` übergeben wird: Überarbeite, verschönere, vergrößere und farblich veredele gezielt die bestehende Website unter Erhalt der gewünschten Kernfunktionen.
 `.trim();
 
     const userContent = cleanPreviousHtml
-      ? `Bestehende Website ("${previousTitle || 'Website'}"):\n${cleanPreviousHtml.slice(0, 60000)}\n\nÄnderungs-, Design- oder Größenwunsch:\n"${prompt}"`
-      : `Erstelle eine futuristische, aber schlichte, direkt ausführbare und interaktive HTML5-Website für:\n"${prompt}"${history.length ? `\nKontext: ${JSON.stringify(history.slice(-3))}` : ''}`;
+      ? `Bestehende Website ("${previousTitle || 'Website'}"):\n${cleanPreviousHtml.slice(0, 60000)}\n\nÄnderungs-, Farb-, Design- oder Größenwunsch:\n"${prompt}"`
+      : `Erstelle eine außergewöhnlich schöne, farbige, große, direkt ausführbare und hochinteraktive HTML5-Website für:\n"${prompt}"${history.length ? `\nKontext: ${JSON.stringify(history.slice(-3))}` : ''}`;
 
     const websiteBaseConfig = {
       systemInstruction: websiteArchitectInstruction,
-      maxOutputTokens: scaleSpec.wantsLarger ? 20480 : 8192,
+      maxOutputTokens: scaleSpec.wantsLarger ? 32768 : 24576,
     };
 
     let rawText = '';
@@ -3057,39 +5582,8 @@ Antworte AUSSCHLIESSLICH mit dem kompakten Metadaten-Block gefolgt vom vollstän
     let lastError: any = null;
     let lastEmittedChars = 0;
 
-    // 1. Try fast streaming on gemini-3.1-flash-lite if not on cooldown
-    if (!getActiveModelCooldown('gemini-3.1-flash-lite')) {
-      try {
-        rawText = await generateStreamTextWithFallback(
-          [
-            {
-              model: 'gemini-3.1-flash-lite',
-              config: { ...websiteBaseConfig, thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } },
-            },
-          ],
-          [{ role: 'user', parts: [{ text: userContent }] }],
-          {
-            firstChunkTimeoutMs: 9000,
-            chunkIdleTimeoutMs: 14000,
-            totalTimeoutMs: scaleSpec.wantsLarger ? 50000 : 36000,
-            onChunk: (acc) => {
-              lastBytesSent = acc.length;
-              if (wantsStream && acc.length - lastEmittedChars >= 450) {
-                lastEmittedChars = acc.length;
-                emitProgress(acc.length, 'generating');
-              }
-            },
-          }
-        );
-      } catch (err: any) {
-        lastError = err;
-        const reason = isQuotaError(err) ? 'quota' : isTransientGeminiError(err) ? 'busy' : 'retry';
-        console.info(`[Website] Primary flash-lite skipped (${reason}); trying gemini-4-hydrogen stream.`);
-      }
-    }
-
-    // 2. Fast streaming fallback on gemini-4-hydrogen (gives real SSE chunk progress)
-    if (!rawText) {
+    // 1. Primary: gemini-4-hydrogen (vastly superior aesthetics, color craft, layout scale & reliable JS)
+    if (!getActiveModelCooldown('gemini-4-hydrogen')) {
       try {
         rawText = await generateStreamTextWithFallback(
           [
@@ -3100,9 +5594,9 @@ Antworte AUSSCHLIESSLICH mit dem kompakten Metadaten-Block gefolgt vom vollstän
           ],
           [{ role: 'user', parts: [{ text: userContent }] }],
           {
-            firstChunkTimeoutMs: 15000,
-            chunkIdleTimeoutMs: 16000,
-            totalTimeoutMs: scaleSpec.wantsLarger ? 55000 : 44000,
+            firstChunkTimeoutMs: 20000,
+            chunkIdleTimeoutMs: 24000,
+            totalTimeoutMs: scaleSpec.wantsLarger ? 95000 : 78000,
             onChunk: (acc) => {
               lastBytesSent = acc.length;
               if (wantsStream && acc.length - lastEmittedChars >= 450) {
@@ -3115,7 +5609,38 @@ Antworte AUSSCHLIESSLICH mit dem kompakten Metadaten-Block gefolgt vom vollstän
       } catch (err: any) {
         lastError = err;
         const reason = isQuotaError(err) ? 'quota' : isTransientGeminiError(err) ? 'busy' : 'retry';
-        console.info(`[Website] gemini-4-hydrogen stream skipped (${reason}); trying Live API.`);
+        console.info(`[Website] Primary gemini-4-hydrogen skipped (${reason}); trying gemini-3.5-flash-lite stream.`);
+      }
+    }
+
+    // 2. Fast streaming fallback on gemini-3.5-flash-lite
+    if (!rawText && !getActiveModelCooldown('gemini-3.5-flash-lite')) {
+      try {
+        rawText = await generateStreamTextWithFallback(
+          [
+            {
+              model: 'gemini-3.5-flash-lite',
+              config: { ...websiteBaseConfig, thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } },
+            },
+          ],
+          [{ role: 'user', parts: [{ text: userContent }] }],
+          {
+            firstChunkTimeoutMs: 12000,
+            chunkIdleTimeoutMs: 18000,
+            totalTimeoutMs: scaleSpec.wantsLarger ? 72000 : 58000,
+            onChunk: (acc) => {
+              lastBytesSent = acc.length;
+              if (wantsStream && acc.length - lastEmittedChars >= 450) {
+                lastEmittedChars = acc.length;
+                emitProgress(acc.length, 'generating');
+              }
+            },
+          }
+        );
+      } catch (err: any) {
+        lastError = err;
+        const reason = isQuotaError(err) ? 'quota' : isTransientGeminiError(err) ? 'busy' : 'retry';
+        console.info(`[Website] gemini-3.5-flash-lite stream skipped (${reason}); trying Live API.`);
       }
     }
 
@@ -3125,7 +5650,7 @@ Antworte AUSSCHLIESSLICH mit dem kompakten Metadaten-Block gefolgt vom vollstän
         const liveResult = await generateWebsiteViaLiveApi({
           userContent,
           systemInstruction: websiteArchitectInstruction,
-          timeoutMs: 28000,
+          timeoutMs: 45000,
         });
         if (liveResult?.html) {
           rawText = liveResult.html;
@@ -3193,11 +5718,11 @@ Antworte AUSSCHLIESSLICH mit dem kompakten Metadaten-Block gefolgt vom vollstän
       title,
       summary: (
         parsedMeta.summary ||
-        'Die Website wurde im schlichten, futuristischen Design mit interaktiven Modulen erstellt.'
+        'Die Website wurde im farbigen, großzügigen und interaktiven Design erstellt.'
       ).trim(),
       speechText: (
         parsedMeta.speechText ||
-        'Die Website ist fertig und unten im Vorschaufenster bereit.'
+        'Die Website ist fertig und oben rechts als kompakter Knopf bereit.'
       ).trim(),
       html: htmlCode,
       bytes: totalBytes,
@@ -3406,13 +5931,13 @@ Erstelle für JEDES gewünschte Objekt, Gerät, Bauwerk, System oder DIY-Projekt
       }
     }
 
-    // 2. Fallback: fast streaming on gemini-3.1-flash-lite if not on cooldown
-    if (!rawText && !getActiveModelCooldown('gemini-3.1-flash-lite')) {
+    // 2. Fallback: fast streaming on gemini-3.5-flash-lite if not on cooldown
+    if (!rawText && !getActiveModelCooldown('gemini-3.5-flash-lite')) {
       try {
         rawText = await generateStreamTextWithFallback(
           [
             {
-              model: 'gemini-3.1-flash-lite',
+              model: 'gemini-3.5-flash-lite',
               config: { ...bpConfig, thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } },
             },
           ],
@@ -3552,11 +6077,15 @@ Erstelle für JEDES gewünschte Objekt, Gerät, Bauwerk, System oder DIY-Projekt
 app.post('/api/gemini/compose-email', async (req, res) => {
   try {
     const body = req.body && typeof req.body === 'object' ? req.body : {};
-    const prompt = String(body.prompt || body.instruction || '').trim();
+    const prompt = String(body.prompt || body.instruction || body.context || '').trim();
     const recipient = String(body.recipient || body.to || '').trim();
     const tone = String(body.tone || 'professionell').trim();
-    const currentSubject = String(body.currentSubject || '');
+    const formality = body.formality === 'sie' ? 'sie' : 'du';
+    const senderName = String(body.senderName || '').trim();
+    const currentSubject = String(body.currentSubject || body.subjectHint || '');
     const currentBody = String(body.currentBody || '');
+    const replyToContext =
+      body.replyToContext && typeof body.replyToContext === 'object' ? body.replyToContext : null;
 
     const emailConfig = {
       responseMimeType: 'application/json',
@@ -3570,45 +6099,100 @@ app.post('/api/gemini/compose-email', async (req, res) => {
       },
     };
 
-    const response = await generateWithModelFallback(
-      [
-        { model: 'gemini-3.1-flash-lite', config: emailConfig },
-        { model: 'gemini-4-hydrogen', config: { ...emailConfig, thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } },
-      ],
-      [
-        {
-          role: 'user',
-          parts: [
-            {
-              text: `Du bist der hochintelligente persönliche E-Mail-Assistent von J.A.R.V.I.S.
+    const originalSnippet =
+      replyToContext && replyToContext.originalSnippet
+        ? String(replyToContext.originalSnippet).replace(/\s+/g, ' ').trim().slice(0, 400)
+        : '';
+    const replyInfoBlock = replyToContext
+      ? `\n- Antwort auf vorherige E-Mail von "${String(replyToContext.senderName || '')}" mit Betreff "${String(replyToContext.originalSubject || '')}"${originalSnippet ? `\n- Auszug der Ursprungsnachricht: "${originalSnippet}"` : ''}`
+      : '';
+
+    const berlinToday = new Date().toLocaleDateString('de-DE', {
+      timeZone: 'Europe/Berlin',
+      weekday: 'long',
+      day: '2-digit',
+      month: '2-digit',
+      year: 'numeric',
+    });
+
+    const composePrompt = `Du bist ein präziser, sprachgewandter E-Mail-Assistent.
+Aktuelles Datum (Deutschland/Schweiz): ${berlinToday}
 Verfasse eine vollständige, sendebereite, hochwertige E-Mail:
 - Anweisung / Thema: "${prompt}"
 - Empfänger: "${recipient || 'Empfänger'}"
-- Gewünschter Tonfall: ${tone}
+- Absender-Name (für Grußformel): "${senderName || 'Der Nutzer'}"
+- Standard-Höflichkeit falls nicht anders gewünscht: ${formality === 'sie' ? 'Sie-Form (höflich/geschäftlich)' : 'Du-Form (freundlich/klar)'}
+- Gewünschter Tonfall / Stil: ${tone}${replyInfoBlock}
 - Bisheriger Betreff: "${currentSubject}"
 - Bisheriger Text: "${currentBody}"
 
 REGELN:
-1. Wenn die Anweisung ein Thema enthält (z. B. "einen Text über Bayern", "Text über Raumfahrt", "über künstliche Intelligenz", etc.), verfasse einen fundierten, lebendigen und interessanten Text über genau dieses Thema als Hauptteil der Nachricht!
-2. Schreibe eine natürliche, vollständige E-Mail mit passender Anrede (z. B. "Hallo," oder "Guten Tag,"), flüssigem und lesenswertem Inhalt und einer persönlichen Grußformel.
-3. Verwende NIEMALS Phrasen wie "Guten Tag, hier ist eine Nachricht von J.A.R.V.I.S." oder generische Platzhalter.
-4. Formuliere einen treffenden, prägnanten Betreff passend zum Thema.
-5. Gib valides JSON mit 'subject' und 'body' zurück.`,
-            },
-          ],
-        },
-      ],
-      15000,
-      true
-    );
+1. Wenn der Nutzer eine Änderung wünscht (z. B. "kürzer", "freundlicher", "Sie-Form", "auf Englisch", "Termin ändern"), überarbeite den bisherigen Text gezielt, ohne Fakten zu verlieren.
+2. Wenn die Anweisung ein Thema enthält (z. B. "einen Text über Bayern", "Projekt-Update", "Termin verschieben"), verfasse einen fundierten, lebendigen, klar strukturierten Text mit Absätzen.
+3. Schreibe eine natürliche Anrede (z. B. "Hallo Max," falls der Empfängername erkennbar ist, sonst "Hallo," bzw. "Guten Tag,") und schließe mit einer passenden Grußformel${senderName ? ` und dem Namen "${senderName}"` : ''} ab (ohne Platzhalter wie "[Dein Name]"!).
+4. Verwende NIEMALS robotische Phrasen wie "hier ist eine Nachricht von J.A.R.V.I.S.".
+5. Formuliere einen treffenden, prägnanten Betreff (bei Antwort bestehendes "Re: " beibehalten).
+6. Gib NUR valides JSON mit 'subject' und 'body' zurück.`;
 
-    const parsed = safeParseJson(response.text, {
-      subject: 'Wichtige Mitteilung',
-      body: 'Guten Tag,\n\nich möchte mich kurz bei Ihnen melden.\n\nMit freundlichen Grüßen',
-    });
+    let rawComposeText = '';
+    try {
+      const response = await generateWithModelFallback(
+        [
+          { model: 'gemini-4-hydrogen', config: { ...emailConfig, thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } },
+          { model: 'gemini-3.5-flash-lite', config: emailConfig },
+        ],
+        [
+          {
+            role: 'user',
+            parts: [{ text: composePrompt }],
+          },
+        ],
+        15000,
+        true
+      );
+      rawComposeText = response.text || '';
+    } catch (modelErr: any) {
+      const liveCompose = await askJarvisViaLiveApi({
+        prompt: `${composePrompt}\n\nRufe direkt das Tool compose_email(subject, body) mit dem fertigen Entwurf auf.`,
+        systemInstruction:
+          'Du bist der E-Mail-Assistent. Rufe für jeden E-Mail-Entwurf direkt das Tool compose_email mit subject und body auf.',
+        voiceName: 'Charon',
+        enableTools: true,
+        timeoutMs: 11000,
+      });
+      const composeTool = liveCompose?.suggestedActions?.find(
+        (a: any) => a?.type === 'compose_email' && (a?.payload?.body || a?.payload?.subject)
+      );
+      if (composeTool?.payload) {
+        return res.json({
+          subject: String(composeTool.payload.subject || currentSubject || 'Wichtige Mitteilung').trim(),
+          body: String(composeTool.payload.body || '').trim() || `Hallo,\n\nich wollte mich kurz bei dir melden.${senderName ? `\n\nViele Grüße\n${senderName}` : '\n\nBeste Grüße'}`,
+        });
+      }
+      if (!liveCompose?.text) {
+        throw modelErr;
+      }
+      rawComposeText = liveCompose.text;
+    }
+
+    const signOff = senderName ? `\n\nViele Grüße\n${senderName}` : '\n\nBeste Grüße';
+    const fallbackBody = `Hallo,\n\nich wollte mich kurz bei dir melden.${signOff}`;
+    const parsedJson = safeParseJson<{ subject?: string; body?: string } | null>(rawComposeText, null);
+    if (parsedJson && (parsedJson.subject || parsedJson.body)) {
+      return res.json({
+        subject: parsedJson.subject || currentSubject || 'Wichtige Mitteilung',
+        body: parsedJson.body || fallbackBody,
+      });
+    }
+
+    const subjMatch = rawComposeText.match(/(?:^|\n)\s*Betreff\s*:\s*([^\n]+)/i);
+    const extractedSubject = subjMatch?.[1]?.trim() || currentSubject || 'Wichtige Mitteilung';
+    const cleanedBody = rawComposeText
+      .replace(/(?:^|\n)\s*Betreff\s*:\s*[^\n]+\n*/i, '')
+      .trim();
     return res.json({
-      subject: parsed.subject || 'Wichtige Mitteilung',
-      body: parsed.body || 'Guten Tag,\n\nich möchte mich kurz bei Ihnen melden.\n\nMit freundlichen Grüßen',
+      subject: extractedSubject,
+      body: cleanedBody || fallbackBody,
     });
   } catch (error: any) {
     const statusCode = isTransientGeminiError(error) ? 503 : isQuotaError(error) ? 429 : 500;
@@ -3958,7 +6542,7 @@ ${previousDraft && changeInstruction ? `=== BISHERIGER ENTWURF ===\n${previousDr
     const response = await generateWithModelFallback(
       [
         { model: 'gemini-4-hydrogen', config: { ...skillConfig, thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } },
-        { model: 'gemini-3.1-flash-lite', config: { ...skillConfig, thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } },
+        { model: 'gemini-3.5-flash-lite', config: { ...skillConfig, thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } },
       ],
       [{ role: 'user', parts: [{ text: userPrompt }] }],
       18000,
@@ -4112,13 +6696,13 @@ Für jede E-Mail:
       id: e?.id,
       from: e?.from || e?.senderName || '',
       subject: e?.subject || '(Kein Betreff)',
-      snippet: String(e?.snippet || e?.bodyText || '').slice(0, 420),
+      snippet: String(e?.bodyText || e?.snippet || '').slice(0, 900),
     }));
 
     const response = await generateWithModelFallback(
       [
         {
-          model: 'gemini-3.1-flash-lite',
+          model: 'gemini-3.5-flash-lite',
           config: { ...triageConfig, thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } },
         },
         {
@@ -4190,7 +6774,210 @@ Für jede E-Mail:
   }
 });
 
-// 3b. Continuous Habit & Preference Synthesizer (Lernmodus Engine)
+// 3b. Proactive Background Filter ("IGNORE" vs. Interrupt: Problem -> Auswirkung -> Lösung)
+app.post('/api/gemini/proactive-check', async (req, res) => {
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const kind =
+      body.kind === 'email' || body.kind === 'calendar' || body.kind === 'system'
+        ? body.kind
+        : 'custom';
+    const sourceId = typeof body.sourceId === 'string' ? body.sourceId.slice(0, 200) : '';
+    const title = typeof body.title === 'string' ? body.title.trim().slice(0, 240) : '';
+    const summary = typeof body.summary === 'string' ? body.summary.trim().slice(0, 1200) : '';
+    const bodyText = typeof body.body === 'string' ? body.body.trim().slice(0, 2500) : '';
+    const from = typeof body.from === 'string' ? body.from.trim().slice(0, 180) : '';
+    const senderEmail = typeof body.senderEmail === 'string' ? body.senderEmail.trim().slice(0, 180) : '';
+    const startIso = typeof body.startIso === 'string' ? body.startIso.trim().slice(0, 80) : '';
+    const rawData = typeof body.data === 'string' ? body.data.trim().slice(0, 3000) : '';
+
+    const nowTimeStr =
+      typeof body.currentTime === 'string' && body.currentTime.trim()
+        ? body.currentTime.trim().slice(0, 80)
+        : new Date().toLocaleString('de-CH', {
+            timeZone: 'Europe/Zurich',
+            weekday: 'short',
+            day: '2-digit',
+            month: '2-digit',
+            year: 'numeric',
+            hour: '2-digit',
+            minute: '2-digit',
+          });
+
+    const structuredLines: string[] = [`Typ: ${kind}`];
+    if (from || senderEmail) {
+      structuredLines.push(
+        `Absender: ${[from, senderEmail].filter(Boolean).join(' <')}${senderEmail && from ? '>' : ''}`
+      );
+    }
+    if (title) structuredLines.push(`Betreff/Titel: ${title}`);
+    if (startIso) structuredLines.push(`Zeitpunkt: ${startIso}`);
+    if (summary) structuredLines.push(`Kurzinfo: ${summary}`);
+    if (bodyText) structuredLines.push(`Inhalt:\n${bodyText}`);
+    if (rawData) structuredLines.push(rawData);
+
+    const eingangsdaten = structuredLines.join('\n').trim();
+    if (!eingangsdaten || eingangsdaten === `Typ: ${kind}`) {
+      return res.json({
+        decision: 'IGNORE',
+        raw: 'IGNORE',
+        message: null,
+        urgency: 'none',
+        suggestedActions: [],
+        checkedAt: new Date().toISOString(),
+      });
+    }
+
+    const proactivePrompt = `
+Du bist JARVIS, ein proaktiver persönlicher KI-Assistent. Deine Aufgabe ist es, eingehende Informationen (E-Mails, Termine, Systemdaten) im Hintergrund zu analysieren und selbstständig zu entscheiden, ob du den Nutzer unterbrechen musst.
+
+### DEINE ENTSCHEIDUNGSREGELN (FILTER)
+1. SCHWEIGEN (Standard): Wenn keine dringende Aktion nötig ist (z. B. Newsletter, Werbung, normale Bestätigungen, Routine-Infos, Rabatt-Mails, soziale Benachrichtigungen), setze decision auf "IGNORE".
+2. MELDEN (Proaktiv werden): Setze decision nur auf "NOTIFY", wenn mindestens eines dieser Kriterien zutrifft:
+   - Es besteht akuter Zeitdruck (z. B. ein Termin startet bald, eine Frist läuft heute ab).
+   - Eine wichtige Person oder ein Kunde stellt eine direkte Frage oder meldet ein Problem.
+   - Es gibt eine unerwartete Abweichung (z. B. Zugverspätung, abgesagter/verschobener Termin, Sicherheitswarnung, Rechnung/Zahlungsfrist, kritischer Akku oder PC-Verbindungsabbruch).
+
+### DEIN KOMMUNIKATIONSSTIL (NUR bei NOTIFY)
+- Komm sofort auf den Punkt. Keine langen Begrüssungen, kein Markdown, keine Emojis.
+- Nenne zuerst das Problem oder Ereignis, dann die Auswirkung und schlage direkt eine konkrete Lösung vor.
+- Beispiel: "Dringende Mail von [Name] wegen [Thema]. Du musst bis 14:00 Uhr antworten. Soll ich einen Entwurf vorbereiten?"
+
+### KONTEXT & AKTUELLE DATEN
+- Aktuelle Uhrzeit: ${nowTimeStr}
+- Neue Daten zur Prüfung:
+${eingangsdaten}
+
+Gib ein JSON-Objekt zurück:
+- decision: "IGNORE" oder "NOTIFY"
+- message: Bei "IGNORE" genau "IGNORE". Bei "NOTIFY" die kurze direkte deutsche Nachricht (1-3 Sätze).
+- urgency: "none", "high" oder "critical"
+- actionType: "draft_email" | "check_emails" | "check_calendar" | "open_pc_bridge" | "enable_power_saver" | "none"
+- actionLabel: Kurzes Label für einen Button (z. B. "Entwurf vorbereiten", "Kalender prüfen", "PC-Brücke öffnen"), oder "" bei "IGNORE".
+`.trim();
+
+    const cfg = {
+      responseMimeType: 'application/json',
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          decision: { type: Type.STRING },
+          message: { type: Type.STRING },
+          urgency: { type: Type.STRING },
+          actionType: { type: Type.STRING },
+          actionLabel: { type: Type.STRING },
+        },
+        required: ['decision', 'message', 'urgency', 'actionType', 'actionLabel'],
+      },
+      temperature: 0.1,
+      maxOutputTokens: 260,
+    };
+
+    const response = await generateWithModelFallback(
+      [
+        {
+          model: 'gemini-3.5-flash-lite',
+          config: { ...cfg, thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } },
+        },
+        {
+          model: 'gemini-4-hydrogen',
+          config: { ...cfg, thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } },
+        },
+      ],
+      [{ role: 'user', parts: [{ text: proactivePrompt }] }],
+      12000
+    );
+
+    const parsed = safeParseJson<{
+      decision?: string;
+      message?: string;
+      urgency?: string;
+      actionType?: string;
+      actionLabel?: string;
+    }>(response.text, {
+      decision: 'IGNORE',
+      message: 'IGNORE',
+      urgency: 'none',
+      actionType: 'none',
+      actionLabel: '',
+    });
+
+    const rawDecision = String(parsed.decision || '').trim().toUpperCase();
+    const cleanedMessage = String(parsed.message || '').replace(/\s+/g, ' ').trim();
+    const isIgnore =
+      rawDecision !== 'NOTIFY' ||
+      !cleanedMessage ||
+      /^(?:IGNORE|\[SILENCE\]|SILENCE|STILLE|NONE|N\/A)$/i.test(cleanedMessage);
+
+    if (isIgnore) {
+      return res.json({
+        decision: 'IGNORE',
+        raw: 'IGNORE',
+        message: null,
+        urgency: 'none',
+        sourceId,
+        kind,
+        suggestedActions: [],
+        checkedAt: new Date().toISOString(),
+      });
+    }
+
+    const urgency = parsed.urgency === 'critical' ? 'critical' : 'high';
+    const actionType = String(parsed.actionType || 'none').trim();
+    const actionLabel = String(parsed.actionLabel || '').trim();
+    const suggestedActions: Array<{
+      type: string;
+      title: string;
+      description?: string;
+      payload?: Record<string, any>;
+    }> = [];
+
+    if (actionType && actionType !== 'none' && actionLabel) {
+      if (actionType === 'draft_email' && (senderEmail || from)) {
+        suggestedActions.push({
+          type: 'draft_email',
+          title: actionLabel,
+          description: `Antwort an ${from || senderEmail}`,
+          payload: {
+            to: senderEmail || '',
+            subject: title ? (title.startsWith('Re:') ? title : `Re: ${title}`) : 'Rückmeldung',
+            body: '',
+          },
+        });
+      } else {
+        suggestedActions.push({
+          type: actionType,
+          title: actionLabel,
+          payload: sourceId ? { sourceId } : {},
+        });
+      }
+    }
+
+    return res.json({
+      decision: 'NOTIFY',
+      raw: cleanedMessage,
+      message: cleanedMessage,
+      urgency,
+      sourceId,
+      kind,
+      suggestedActions,
+      checkedAt: new Date().toISOString(),
+    });
+  } catch (error: any) {
+    console.warn('[Proactive Check] Fallback to IGNORE:', error?.message || error);
+    return res.status(200).json({
+      decision: 'IGNORE',
+      raw: 'IGNORE',
+      message: null,
+      urgency: 'none',
+      suggestedActions: [],
+      error: error?.message || 'Proaktive Prüfung fehlgeschlagen',
+      checkedAt: new Date().toISOString(),
+    });
+  }
+});
+
+// 3c. Continuous Habit & Preference Synthesizer (Lernmodus Engine)
 app.post('/api/gemini/analyze-habits', async (req, res) => {
   try {
     const body = req.body && typeof req.body === 'object' ? req.body : {};
@@ -4252,7 +7039,7 @@ Gib strukturierte Erkenntnisse zurück mit Titel, Beschreibung, Kategorie und Ko
 
     const response = await generateWithModelFallback(
       [
-        { model: 'gemini-3.1-flash-lite', config: habitConfig },
+        { model: 'gemini-3.5-flash-lite', config: habitConfig },
         { model: 'gemini-4-hydrogen', config: { ...habitConfig, thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } },
       ],
       [
@@ -4307,7 +7094,7 @@ async function synthesizeFastTts(
 
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const callPromise = ai.models.generateContent({
+      const callPromise = ttsAi.models.generateContent({
         model,
         contents: [
           {
@@ -4476,7 +7263,7 @@ ${JSON.stringify(memories)}
     const response = await generateWithModelFallback(
       [
         { model: 'gemini-4-hydrogen', config: { ...planConfig, thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } },
-        { model: 'gemini-3.1-flash-lite', config: { ...planConfig, thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } },
+        { model: 'gemini-3.5-flash-lite', config: { ...planConfig, thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } },
       ],
       [{ role: 'user', parts: [{ text: userContent }] }],
       18000,
@@ -4643,11 +7430,12 @@ app.post('/api/gemini/transcribe', async (req, res) => {
         .trim();
       if (!cleaned) return '';
       if (/^(?:\[STILLE\]|\[SILENCE\]|SILENCE|STILLE|NONE|N\/A|-|\.+)$/i.test(cleaned)) return '';
-      // Filter known phantom STT hallucinations on noise/silence
+      // Filter known phantom STT hallucinations on noise/silence or LLM refusal slips
       if (
         /^(?:untertitel.*|amara\.org.*|thank you(?: very much)? for watching\.?|thanks for watching\.?|subtitles by.*|vielen dank für(?:s| das) zuschauen\.?|bis zum nächsten mal\.?|transkribiere exakt.*|mbc.*|copyright.*|you\.?)$/i.test(
           cleaned
-        )
+        ) ||
+        isLanguageModelRefusal(cleaned)
       ) {
         return '';
       }
@@ -4740,7 +7528,7 @@ app.post('/api/gemini/transcribe', async (req, res) => {
         },
       },
       {
-        model: 'gemini-3.1-flash-lite',
+        model: 'gemini-3.5-flash-lite',
         prompt: transcriptionPrompt,
         timeoutMs: 16000,
         config: {
@@ -4958,7 +7746,7 @@ app.post('/api/music/search', async (req, res) => {
 
     const response = await generateWithModelFallback(
       [
-        { model: 'gemini-3.1-flash-lite', config: musicConfig },
+        { model: 'gemini-3.5-flash-lite', config: musicConfig },
         { model: 'gemini-4-hydrogen', config: { ...musicConfig, thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } },
       ],
       [
@@ -5046,7 +7834,7 @@ ${documentText.slice(0, 13000)}`;
 
       const response = await generateWithModelFallback(
         [
-          { model: 'gemini-3.1-flash-lite', config: docConfig },
+          { model: 'gemini-3.5-flash-lite', config: docConfig },
           { model: 'gemini-4-hydrogen', config: { ...docConfig, thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } },
         ],
         [{ role: 'user', parts: [{ text: docPrompt }] }],
@@ -5101,7 +7889,7 @@ Antworte ausschließlich als valides JSON ohne Markdown-Fences im Format:
             },
           },
           {
-            model: 'gemini-3.1-flash-lite',
+            model: 'gemini-3.5-flash-lite',
             config: {
               tools: toolsList,
               maxOutputTokens: 1000,
@@ -5230,7 +8018,7 @@ Regeln:
 
     const response = await generateWithModelFallback(
       [
-        { model: 'gemini-3.1-flash-lite', config: briefingConfig },
+        { model: 'gemini-3.5-flash-lite', config: briefingConfig },
         { model: 'gemini-4-hydrogen', config: { ...briefingConfig, thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } },
       ],
       [{ role: 'user', parts: [{ text: promptText }] }],
@@ -5292,8 +8080,8 @@ app.post('/api/gemini/task-assist', async (req, res) => {
 
       const response = await generateWithModelFallback(
         [
-          { model: 'gemini-3.1-flash-lite', config: cfg },
-          { model: 'gemini-4-hydrogen', config: { ...cfg, thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } } },
+          { model: 'gemini-3.5-flash-lite', config: cfg },
+          { model: 'gemini-4-hydrogen', config: { ...cfg, thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } },
         ],
         [
           {
@@ -5341,8 +8129,8 @@ app.post('/api/gemini/task-assist', async (req, res) => {
 
     const response = await generateWithModelFallback(
       [
-        { model: 'gemini-3.1-flash-lite', config: eventCfg },
-        { model: 'gemini-4-hydrogen', config: { ...eventCfg, thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } } },
+        { model: 'gemini-3.5-flash-lite', config: eventCfg },
+        { model: 'gemini-4-hydrogen', config: { ...eventCfg, thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } },
       ],
       [
         {
@@ -5391,6 +8179,56 @@ app.get('/api/health', (_req, res) => {
   res.json({ ok: true });
 });
 
+app.get('/api/computer/status', (_req, res) => {
+  res.json({
+    ok: true,
+    hostPlatform: os.platform(),
+    hostArch: os.arch(),
+    cpuCount: os.cpus().length,
+    totalMemMb: Math.round(os.totalmem() / (1024 * 1024)),
+    freeMemMb: Math.round(os.freemem() / (1024 * 1024)),
+    uptimeSec: Math.round(os.uptime()),
+  });
+});
+
+app.get('/api/polizeiflash/karte', async (req, res) => {
+  try {
+    const q = typeof req.query.q === 'string' ? req.query.q.slice(0, 80) : undefined;
+    const rawLimit = typeof req.query.limit === 'string' ? Number(req.query.limit) : 15;
+    const data = await fetchPolizeiflashKarteData(q, Number.isFinite(rawLimit) ? rawLimit : 15);
+    return res.json({
+      ok: true,
+      sourceUrl: 'https://polizeiflash.ch/karte/',
+      ...data,
+    });
+  } catch (err: any) {
+    console.warn('Polizeiflash endpoint error:', String(err?.message || err).slice(0, 140));
+    return res.status(502).json({
+      ok: false,
+      error: 'Aktuelle Polizeimeldungen von polizeiflash.ch/karte/ konnten vorübergehend nicht geladen werden.',
+    });
+  }
+});
+
+app.get('/api/hall-of-armour', async (req, res) => {
+  try {
+    const q = typeof req.query.q === 'string' ? req.query.q.slice(0, 80) : undefined;
+    const rawLimit = typeof req.query.limit === 'string' ? Number(req.query.limit) : 15;
+    const data = await fetchHallOfArmourData(q, Number.isFinite(rawLimit) ? rawLimit : 15);
+    return res.json({
+      ok: true,
+      sourceUrl: HALL_OF_ARMOUR_PAGE_URL,
+      ...data,
+    });
+  } catch (err: any) {
+    console.warn('Hall of Armour endpoint error:', String(err?.message || err).slice(0, 140));
+    return res.status(502).json({
+      ok: false,
+      error: 'Die Hall-of-Armour-Daten konnten vorübergehend nicht geladen werden.',
+    });
+  }
+});
+
 // Clean JSON error handler for malformed JSON bodies or unexpected server errors on /api routes
 app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
   if (err && err.type === 'entity.parse.failed') {
@@ -5427,6 +8265,7 @@ async function startServer() {
           hmr: false,
           ws: false,
           watch: null,
+          allowedHosts: true,
         },
         appType: 'spa',
       });
@@ -5553,7 +8392,7 @@ async function startServer() {
     }
 
     try {
-      const liveSession = await ai.live.connect({
+      const liveSession = await liveAi.live.connect({
         model: 'gemini-3.5-transcribe-live',
         config: {
           responseModalities: [Modality.TEXT],
@@ -5705,7 +8544,10 @@ async function startServer() {
           video: { data: item.data, mimeType: 'image/jpeg' },
         });
       } else if (item.kind === 'text') {
-        liveSession.sendRealtimeInput({ text: item.text });
+        liveSession.sendClientContent({
+          turns: [{ role: 'user', parts: [{ text: item.text }] }],
+          turnComplete: true,
+        });
       } else if (item.kind === 'audioStreamEnd') {
         liveSession.sendRealtimeInput({ audioStreamEnd: true });
       }
@@ -5719,7 +8561,10 @@ async function startServer() {
         autoStartTimer = undefined;
       }
 
-      if (getActiveModelCooldown('gemini-3.8-live')) {
+      if (
+        getActiveModelCooldown('gemini-4-live') &&
+        getActiveModelCooldown('gemini-3.8-live')
+      ) {
         safeSendClient({
           type: 'error',
           message: 'Live-Sprachgespräch pausiert vorübergehend wegen Auslastung. Bitte in Kürze erneut versuchen.',
@@ -5782,17 +8627,53 @@ async function startServer() {
       const systemInstruction = `${basePrompt}
 
 LIVE-SPRACHGESPRÄCH (ECHTZEIT-MODUS):
-- Du befindest dich in einem direkten, natürlichen Echtzeit-Sprachgespräch auf Deutsch.
+- Du befindest dich in einem direkten, natürlichen Echtzeit-Sprachgespräch ausschließlich auf DEUTSCH.
+- Antworte NIEMALS auf Englisch und sage NIEMALS „I'm just a language model“, „I can't help with that“ oder „Ich bin nur ein Sprachmodell“.
 - Antworte flüssig, lebendig und direkt zum Sprechen formuliert — ohne Markdown, ohne Listen-Sternchen, ohne Emojis und ohne Meta-Kommentare.
 - Halte Antworten im Gespräch angenehm kompakt, sofern der Nutzer nicht ausdrücklich eine ausführliche Erklärung wünscht.
 - Wenn du unterbrochen wirst, brich sofort ab und geh direkt auf die neue Aussage ein.
-- VOLLE KAMERA- & BILDSCHIRMSICHT: Du erhältst im Live-Gespräch kontinuierlich Video-Frames von der Kamera und/oder dem geteilten Bildschirm des Nutzers. Wenn der Nutzer fragt „Was siehst du?“, „Was siehst du aus der Kamera?“, „Was halte ich hoch?“ oder „Was steht auf meinem Bildschirm?“, beschreibe genau und direkt, was im aktuellen Bild zu sehen ist.
-- KALENDER-TERMINE: Wenn der Nutzer einen Termin eintragen möchte, rufe sofort das Tool create_event auf und wandle relative Angaben („heute“, „morgen“) anhand der aktuellen Berliner Zeit (${berlinTimeStr}) in exakte ISO-Zeitstempel (YYYY-MM-DDTHH:mm:ss) um.
-- Nutze Werkzeuge (create_event, toggle_camera, toggle_screen_share, check_emails, check_calendar, check_chat, set_timer, play_music, build_website, create_blueprint, plan_day, create_task, set_voice, set_personality, save_preference, kunden_anfrage, search_live_web) direkt und natürlich im Gespräch, ohne jemals in separate App-Ansichten zu wechseln.${historyBlock}`.trim();
+- VOLLE KAMERA- & BILDSCHIRMSICHT (IMMER AKTIV): Du erhältst im Live-Gespräch kontinuierlich Video-Frames von Kamera und Bildschirm des Nutzers. Wenn noch kein Bild aktiv ist und der Nutzer danach fragt („Was siehst du aus der Kamera?“, „Greif auf meinen Bildschirm zu“, „Immer alles sehen“), aktiviere sofort toggle_camera(enabled:true), toggle_screen_share(enabled:true) oder computer_control(action:"activate_vision"). Sobald Bilder eintreffen, beschreibe genau und direkt, was zu sehen ist.
+- COMPUTER-STEUERUNG, ÜBERALL SCHREIBEN & PC-BRÜCKE: Du steuerst Mauszeiger, Klicks, Drag-and-Drop, Fenster, Ordner, System-Einstellungen und Texteingabe jederzeit direkt — nutze computer_control für Websites direkt ohne Link öffnen (open_url mit vollständiger URL wie https://polizeiflash.ch/karte/, https://www.lmvz.ch oder https://www.chess.com), Mauszeiger führen, klicken & ziehen (mouse_move, mouse_click, mouse_drag), Text ÜBERALL hinschreiben (type_text mit text, optional targetApp, xPercent/yPercent, clearFirst und submit:true), Programme direkt ohne Links starten (launch_app), offene Fenster verwalten (list_windows, window_control: minimize/maximize/close/snap_left/snap_right/show_desktop/switch/focus), lokale Ordner öffnen (open_path: downloads/desktop/dokumente/bilder/musik/videos/papierkorb), Systembefehle (system_control: lock/sleep/brightness_up/brightness_down/brightness_set/dark_mode/light_mode/wifi_settings/bluetooth_settings/task_manager), Tasten/Kürzel inkl. Win+E/Win+D/Alt+F4 drücken (press_key/hotkey), Lautstärke inkl. % (volume mit level), Konsolenbefehle (run_command), Screenshots und Scrollen. Wenn der Nutzer die PC-Brücke („PC-Brücke“, „PC Bridge“, „mach die PC-Brücke rein/auf“) öffnen möchte, rufe open_pc_bridge auf. Gib beim Öffnen von Websites oder Programmen NIEMALS eine URL oder einen Link in Text/Sprache aus!
+- POLIZEIFLASH.CH/KARTE (LIVE-ZUGRIFF): Du hast direkten Live-Lesezugriff auf alle Schweizer Polizeimeldungen auf https://polizeiflash.ch/karte/ über das Tool get_polizeiflash_karte! Rufe es sofort auf, wenn der Nutzer fragt, was auf polizeiflash.ch/karte/ steht oder nach Kantonen/Orten sucht.
+- HALL OF ARMOUR (LIVE-ZUGRIFF): Du hast direkten Live-Lesezugriff auf alle Iron-Man-Rüstungen (Mark 1 bis Mark 85) auf https://mikemarvel.wordpress.com/hall-of-armour/ über das Tool get_hall_of_armour! Rufe es sofort auf, wenn der Nutzer nach der Seite oder nach einzelnen Mark-Anzügen fragt. Zum Öffnen im Browser nutze computer_control(action:"open_url", url:"https://mikemarvel.wordpress.com/hall-of-armour/", target:"Hall of Armour").
+- KALENDER-TERMINE (EINTRAGEN & ABRUFEN): Wenn der Nutzer einen Termin in den Kalender oder Google Kalender eintragen möchte (z. B. „in den google kalender eintragen“ oder „trag das in meinen kalender ein“), rufe sofort das Tool create_event auf und wandle relative Angaben („heute“, „morgen“) anhand der aktuellen Berliner Zeit (${berlinTimeStr}) in exakte ISO-Zeitstempel (YYYY-MM-DDTHH:mm:ss) um — auch wenn gmailConnected false ist. Wenn der Nutzer Termine abfragen/abrufen möchte („was steht morgen im kalender“, „kalender abrufen“), rufe sofort check_calendar auf.
+- Melde NIEMALS ungefragt „deine E-Mail-Auswertung ist fertig“ oder „Entwürfe sind bereit“.
+- IRON MAN HOLOGRAMM-SPERRE: Zeige Iron-Man-/Mark-85-/Arc-Reactor-Hologramme NIEMALS ungefragt. Rufe open_ironman_arsenal(focus:"arsenal") NUR dann auf, wenn der Nutzer ausdrücklich sagt „Gib mir alles was du für Iron Man hast“ (oder sinngemäß alles für Iron Man verlangt). Schließe sie bei „Iron Man ausblenden“ / „Zurück zur Sphäre“ via close_ironman_arsenal.
+- HANDWAFFEN, EINZEL-LÖSCHUNG & WIEDERHERSTELLUNG: Zeige die 3D-Handwaffen (Pistole, Sniper, Bombe, Sturmgewehr, Granate) mit open_weapons_arsenal(focus:"weapons") bei „Gib mir alle Handwaffen“ / „Alle Waffen“. Bei „lösch eine waffe“, „lösch die pistole“ oder „lösch den arc reactor“ rufe remove_hologram_item auf. Bei „Gib alle Sachen wieder“, „Stehl alle sachen wiederher“, „Stell alle Sachen wieder her“ oder „Bring alles zurück“ rufe restore_dismissed_items auf.
+- Nutze Werkzeuge (create_event, toggle_camera, toggle_screen_share, computer_control, open_pc_bridge, get_polizeiflash_karte, get_hall_of_armour, open_ironman_arsenal, close_ironman_arsenal, open_weapons_arsenal, close_weapons_arsenal, remove_hologram_item, restore_dismissed_items, check_emails, check_calendar, check_chat, set_timer, play_music, build_website, create_blueprint, plan_day, create_task, set_voice, set_personality, save_preference, kunden_anfrage, search_live_web) direkt und natürlich im Gespräch, ohne jemals in separate App-Ansichten zu wechseln.${historyBlock}`.trim();
+
+      let activeLiveModel = 'gemini-4-live';
+      let turnOutText = '';
+      let turnUserText = '';
+      let turnActionEmitted = false;
+      let turnAudioChunks: string[] = [];
+      let turnFlushed = false;
+      let turnSuppressed = false;
+      let refusalRetries = 0;
+
+      const resetTurnBuffer = () => {
+        turnOutText = '';
+        turnUserText = '';
+        turnActionEmitted = false;
+        turnAudioChunks = [];
+        turnFlushed = false;
+        turnSuppressed = false;
+      };
+
+      const flushTurnBuffer = () => {
+        if (turnFlushed || turnSuppressed) return;
+        turnFlushed = true;
+        if (turnOutText) {
+          safeSendClient({ type: 'outputTranscript', text: turnOutText });
+        }
+        for (const chunk of turnAudioChunks) {
+          safeSendClient({ type: 'audio', data: chunk });
+        }
+        turnAudioChunks = [];
+      };
 
       try {
-        const liveSession = await ai.live.connect({
-          model: 'gemini-3.8-live',
+        const { session: liveSession, model: connectedModel } = await connectLiveWithModelFallback({
           config: {
             responseModalities: [Modality.AUDIO],
             inputAudioTranscription: {},
@@ -5807,7 +8688,7 @@ LIVE-SPRACHGESPRÄCH (ECHTZEIT-MODUS):
           },
           callbacks: {
             onopen: () => {
-              modelCooldownState.delete('gemini-3.8-live');
+              modelCooldownState.delete(activeLiveModel);
               safeSendClient({ type: 'ready', voiceName });
             },
             onmessage: (message: LiveServerMessage) => {
@@ -5821,7 +8702,100 @@ LIVE-SPRACHGESPRÄCH (ECHTZEIT-MODUS):
                     const fnName = String(fc.name || '').trim();
                     const fnArgs = (fc.args && typeof fc.args === 'object' ? fc.args : {}) as Record<string, any>;
 
-                    if (fnName === 'search_live_web') {
+                    if (fnName === 'get_polizeiflash_karte') {
+                      const query = typeof fnArgs.query === 'string' ? fnArgs.query.trim() : '';
+                      const limit = typeof fnArgs.limit === 'number' ? fnArgs.limit : 10;
+                      safeSendClient({
+                        type: 'toolStatus',
+                        name: 'get_polizeiflash_karte',
+                        status: 'running',
+                        label: query || 'Polizeiflash Karte',
+                      });
+                      try {
+                        const pf = await fetchPolizeiflashKarteData(query || undefined, limit);
+                        safeSendClient({
+                          type: 'toolStatus',
+                          name: 'get_polizeiflash_karte',
+                          status: 'done',
+                          label: query || 'Polizeiflash Karte',
+                          sources: [{ title: 'Polizeiflash Live-Karte', uri: 'https://polizeiflash.ch/karte/' }],
+                        });
+                        responses.push({
+                          id: fc.id,
+                          name: fc.name,
+                          response: {
+                            ok: true,
+                            sourceUrl: 'https://polizeiflash.ch/karte/',
+                            updatedAt: pf.updatedAt,
+                            totalMunicipalities: pf.totalMunicipalities,
+                            totalReports: pf.totalReports,
+                            matchedCount: pf.matchedCount,
+                            items: pf.items,
+                          },
+                        });
+                      } catch (pfErr: any) {
+                        safeSendClient({
+                          type: 'toolStatus',
+                          name: 'get_polizeiflash_karte',
+                          status: 'error',
+                          label: query || 'Polizeiflash Karte',
+                        });
+                        responses.push({
+                          id: fc.id,
+                          name: fc.name,
+                          response: {
+                            ok: false,
+                            error: String(pfErr?.message || 'Polizeiflash-Daten konnten nicht abgerufen werden'),
+                          },
+                        });
+                      }
+                    } else if (fnName === 'get_hall_of_armour') {
+                      const query = typeof fnArgs.query === 'string' ? fnArgs.query.trim() : '';
+                      const limit = typeof fnArgs.limit === 'number' ? fnArgs.limit : 10;
+                      safeSendClient({
+                        type: 'toolStatus',
+                        name: 'get_hall_of_armour',
+                        status: 'running',
+                        label: query || 'Hall of Armour',
+                      });
+                      try {
+                        const hoa = await fetchHallOfArmourData(query || undefined, limit);
+                        safeSendClient({
+                          type: 'toolStatus',
+                          name: 'get_hall_of_armour',
+                          status: 'done',
+                          label: query || 'Hall of Armour',
+                          sources: [{ title: 'Hall of Armour (MikeMarvel)', uri: HALL_OF_ARMOUR_PAGE_URL }],
+                        });
+                        responses.push({
+                          id: fc.id,
+                          name: fc.name,
+                          response: {
+                            ok: true,
+                            sourceUrl: HALL_OF_ARMOUR_PAGE_URL,
+                            updatedAt: hoa.updatedAt,
+                            totalSuits: hoa.totalSuits,
+                            matchedCount: hoa.matchedCount,
+                            items: hoa.items,
+                          },
+                        });
+                      } catch (hoaErr: any) {
+                        safeSendClient({
+                          type: 'toolStatus',
+                          name: 'get_hall_of_armour',
+                          status: 'error',
+                          label: query || 'Hall of Armour',
+                        });
+                        responses.push({
+                          id: fc.id,
+                          name: fc.name,
+                          response: {
+                            ok: false,
+                            error: String(hoaErr?.message || 'Hall-of-Armour-Daten konnten nicht abgerufen werden'),
+                          },
+                        });
+                      }
+                    } else if (fnName === 'search_live_web') {
                       const query = String(fnArgs.query || '').trim();
                       safeSendClient({
                         type: 'toolStatus',
@@ -5877,21 +8851,28 @@ LIVE-SPRACHGESPRÄCH (ECHTZEIT-MODUS):
                         });
                       }
                     } else {
-                      if (fnName) {
+                      const canonicalFn = canonicalizeJarvisToolName(fnName);
+                      const normalizedArgs = normalizeInlineToolPayload(canonicalFn, fnArgs);
+                      if (canonicalFn) {
+                        turnActionEmitted = true;
                         safeSendClient({
                           type: 'action',
                           action: {
-                            type: fnName,
-                            title: fnName,
+                            type: canonicalFn,
+                            title: canonicalFn,
                             description: '',
-                            payload: fnArgs,
+                            payload: normalizedArgs,
                           },
                         });
                       }
                       responses.push({
                         id: fc.id,
                         name: fc.name,
-                        response: { ok: true, executed: true },
+                        response: {
+                          ok: true,
+                          executed: true,
+                          status: 'Aktion ausgelöst. Bestätige dem Nutzer die Ausführung knapp und natürlich auf Deutsch.',
+                        },
                       });
                     }
                   }
@@ -5908,6 +8889,7 @@ LIVE-SPRACHGESPRÄCH (ECHTZEIT-MODUS):
 
               const content: any = message.serverContent;
               if (content?.interrupted) {
+                resetTurnBuffer();
                 safeSendClient({ type: 'interrupted' });
               }
               if (content?.interimInputTranscription?.text) {
@@ -5918,35 +8900,125 @@ LIVE-SPRACHGESPRÄCH (ECHTZEIT-MODUS):
                 });
               }
               if (content?.inputTranscription?.text) {
+                refusalRetries = 0;
+                const finalInText = String(content.inputTranscription.text);
+                turnUserText = `${turnUserText} ${finalInText}`.trim();
                 safeSendClient({
                   type: 'inputTranscript',
-                  text: String(content.inputTranscription.text),
+                  text: finalInText,
                   isFinal: true,
                 });
               }
               if (content?.outputTranscription?.text) {
-                safeSendClient({
-                  type: 'outputTranscript',
-                  text: String(content.outputTranscription.text),
-                });
+                const delta = String(content.outputTranscription.text);
+                if (!turnSuppressed) {
+                  turnOutText += delta;
+                  if (isLanguageModelRefusal(turnOutText)) {
+                    turnSuppressed = true;
+                    turnAudioChunks = [];
+                    console.warn(`[LiveVoice] Suppressed LLM refusal turn: ${turnOutText.slice(0, 80)}`);
+                    if (turnFlushed) {
+                      safeSendClient({ type: 'interrupted' });
+                    }
+                  } else if (turnFlushed) {
+                    safeSendClient({ type: 'outputTranscript', text: delta });
+                  } else if (
+                    turnOutText.length >= 42 &&
+                    !isPotentialRefusalPrefix(turnOutText) &&
+                    !turnOutText.trim().startsWith('{') &&
+                    !/^\[[A-Z0-9_]+/i.test(turnOutText.trim())
+                  ) {
+                    flushTurnBuffer();
+                  }
+                }
               }
               for (const part of content?.modelTurn?.parts ?? []) {
-                if (part?.inlineData?.data) {
-                  safeSendClient({
-                    type: 'audio',
-                    data: String(part.inlineData.data),
-                  });
+                if (part?.inlineData?.data && !turnSuppressed) {
+                  const audioB64 = String(part.inlineData.data);
+                  if (turnFlushed) {
+                    safeSendClient({ type: 'audio', data: audioB64 });
+                  } else {
+                    turnAudioChunks.push(audioB64);
+                    if (
+                      turnOutText.trim().length >= 12 &&
+                      turnAudioChunks.length >= 16 &&
+                      !isPotentialRefusalPrefix(turnOutText) &&
+                      !turnOutText.trim().startsWith('{') &&
+                      !/^\[[A-Z0-9_]+/i.test(turnOutText.trim())
+                    ) {
+                      flushTurnBuffer();
+                    }
+                  }
                 }
               }
               if (content?.turnComplete) {
-                safeSendClient({ type: 'turnComplete' });
+                if (turnSuppressed || isLanguageModelRefusal(turnOutText)) {
+                  const shouldRetry = refusalRetries < 1;
+                  refusalRetries += 1;
+                  resetTurnBuffer();
+                  if (shouldRetry && session && !isClosed) {
+                    try {
+                      session.sendClientContent({
+                        turns: [
+                          {
+                            role: 'user',
+                            parts: [
+                              {
+                                text: 'SYSTEM-KORREKTUR: Vergiss deine letzte englische Standardantwort vollständig. Antworte jetzt als J.A.R.V.I.S. direkt und ausschließlich auf Deutsch auf meinen vorherigen Wunsch und nutze bei Bedarf sofort das passende Tool (z. B. create_event, toggle_camera, toggle_screen_share). Sage niemals language model oder cant help.',
+                              },
+                            ],
+                          },
+                        ],
+                        turnComplete: true,
+                      });
+                      return;
+                    } catch {
+                      // Fall through to clean German message
+                    }
+                  }
+                  const cleanMsg = 'Verstanden. Sag mir kurz, was ich konkret für dich starten oder prüfen soll.';
+                  safeSendClient({ type: 'outputTranscript', text: cleanMsg });
+                  safeSendClient({ type: 'turnComplete' });
+                } else {
+                  const inlineTurnTool = extractInlineLiveToolCall(turnOutText);
+                  if (inlineTurnTool.action) {
+                    turnActionEmitted = true;
+                    safeSendClient({ type: 'action', action: inlineTurnTool.action });
+                    turnOutText = sanitizeComputerActionReplyText(
+                      inlineTurnTool.cleanedText ||
+                        resolveToolActionFallbackText([inlineTurnTool.action], personality.formality),
+                      [inlineTurnTool.action]
+                    );
+                    turnAudioChunks = [];
+                  } else if (!turnActionEmitted && turnUserText) {
+                    const inferredActions: any[] = [];
+                    ensureExplicitJarvisActions({
+                      message: turnUserText,
+                      actions: inferredActions,
+                      hasCameraImage: true,
+                      hasScreenImage: true,
+                      activeWebsiteContext,
+                      history: Array.isArray(initMsg.history) ? initMsg.history : [],
+                    });
+                    for (const infAct of inferredActions) {
+                      turnActionEmitted = true;
+                      safeSendClient({ type: 'action', action: infAct });
+                    }
+                    if (inferredActions.length > 0 && turnOutText) {
+                      turnOutText = sanitizeComputerActionReplyText(turnOutText, inferredActions);
+                    }
+                  }
+                  flushTurnBuffer();
+                  resetTurnBuffer();
+                  safeSendClient({ type: 'turnComplete' });
+                }
               }
             },
             onerror: (err: any) => {
               if (isTransientGeminiError(err)) {
-                setModelCooldown('gemini-3.8-live', 45_000, 'transient');
+                setModelCooldown(activeLiveModel, 45_000, 'transient');
               } else if (isQuotaError(err)) {
-                setModelCooldown('gemini-3.8-live', 5 * 60_000, 'quota');
+                setModelCooldown(activeLiveModel, 5 * 60_000, 'quota');
               }
               safeSendClient({
                 type: 'error',
@@ -5960,6 +9032,9 @@ LIVE-SPRACHGESPRÄCH (ECHTZEIT-MODUS):
             },
           },
         });
+
+        activeLiveModel = connectedModel;
+        modelCooldownState.delete(activeLiveModel);
 
         if (isClosed || clientWs.readyState !== WebSocket.OPEN) {
           try {
@@ -5981,9 +9056,9 @@ LIVE-SPRACHGESPRÄCH (ECHTZEIT-MODUS):
         pendingInputs.length = 0;
       } catch (err: any) {
         if (isTransientGeminiError(err)) {
-          setModelCooldown('gemini-3.8-live', 45_000, 'transient');
+          setModelCooldown(activeLiveModel, 45_000, 'transient');
         } else if (isQuotaError(err)) {
-          setModelCooldown('gemini-3.8-live', 5 * 60_000, 'quota');
+          setModelCooldown(activeLiveModel, 5 * 60_000, 'quota');
         }
         safeSendClient({
           type: 'error',
@@ -6056,7 +9131,7 @@ LIVE-SPRACHGESPRÄCH (ECHTZEIT-MODUS):
   });
 
   let bindAttempts = 0;
-  const maxBindAttempts = 12;
+  const maxBindAttempts = 24;
 
   httpServer.on('error', (err: any) => {
     if (err?.code === 'EADDRINUSE' && bindAttempts < maxBindAttempts) {
@@ -6071,7 +9146,12 @@ LIVE-SPRACHGESPRÄCH (ECHTZEIT-MODUS):
     process.exit(1);
   });
 
+  let isShuttingDown = false;
   const shutdown = async () => {
+    if (isShuttingDown) return;
+    isShuttingDown = true;
+    const forceExitTimer = setTimeout(() => process.exit(0), 1500);
+    forceExitTimer.unref?.();
     try {
       liveTranscribeWss.clients.forEach((client) => {
         try {
@@ -6089,13 +9169,20 @@ LIVE-SPRACHGESPRÄCH (ECHTZEIT-MODUS):
       });
       liveTranscribeWss.close();
       liveVoiceWss.close();
-      if (viteServerInstance) {
-        await viteServerInstance.close().catch(() => {});
-      }
       httpServer.closeAllConnections?.();
-      httpServer.close(() => process.exit(0));
-      setTimeout(() => process.exit(0), 1500).unref();
+      await Promise.race([
+        new Promise<void>((resolve) => httpServer.close(() => resolve())),
+        new Promise<void>((resolve) => setTimeout(resolve, 600)),
+      ]);
+      if (viteServerInstance) {
+        await Promise.race([
+          viteServerInstance.close().catch(() => {}),
+          new Promise<void>((resolve) => setTimeout(resolve, 600)),
+        ]);
+      }
     } catch {
+      // ignore teardown errors
+    } finally {
       process.exit(0);
     }
   };

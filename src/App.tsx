@@ -20,6 +20,7 @@ import {
   createNewChatId,
   createUniqueMessageId,
   deleteAccountChat,
+  deleteAllLocalChats,
   deleteLocalChat,
   ensureUserProfile,
   loadAccountChatMessages,
@@ -29,7 +30,16 @@ import {
   saveLocalChat,
   subscribeUserChats,
 } from './services/chatHistory';
-import { listEmails, EmailMessage, markEmailAsRead, archiveEmail } from './services/gmail';
+import {
+  listEmails,
+  listSentEmails,
+  EmailMessage,
+  markEmailAsRead,
+  archiveEmail,
+  extractRecentContacts,
+  resolveContactEmailByName,
+  findMatchingEmailForReply,
+} from './services/gmail';
 import { listCalendarEvents, CalendarEvent } from './services/calendar';
 import {
   listGoogleTasks,
@@ -62,6 +72,17 @@ import {
 import { useJarvisVoice } from './hooks/useJarvisVoice';
 import { useLiveVoiceConversation } from './hooks/useLiveVoiceConversation';
 import { playJarvisActionComplete } from './services/audioFeedback';
+import {
+  ProactiveAlertItem,
+  ProactiveCheckRequest,
+  loadProactiveEnabled,
+  loadProactiveHistory,
+  loadSeenProactiveKeys,
+  runProactiveCheck,
+  saveProactiveHistory,
+  saveSeenProactiveKeys,
+} from './services/proactiveFilter';
+import { ProactiveAlertToast } from './components/ProactiveAlertToast';
 
 import { HeaderNav } from './components/HeaderNav';
 import { ChatHistoryDrawer } from './components/ChatHistoryDrawer';
@@ -75,7 +96,13 @@ import { AndroidUsbHub } from './components/AndroidUsbHub';
 import { GoogleChatHub } from './components/GoogleChatHub';
 import { MusicTrack, searchYouTubeMusic, SNOWMAN_DEFAULT_TRACK } from './services/youtubeMusic';
 import { ConfirmationModal, ConfirmationRequest } from './components/ConfirmationModal';
-import { WebsiteStudioModal, GeneratedWebsite } from './components/WebsiteStudioModal';
+import {
+  WebsiteStudioModal,
+  GeneratedWebsite,
+  AppOrderPayload,
+  APP_ORDER_SENDER_EMAIL,
+  APP_ORDER_RECIPIENT_EMAIL,
+} from './components/WebsiteStudioModal';
 import { WebsiteCornerDock } from './components/WebsiteCornerDock';
 import { BlueprintStudioModal } from './components/BlueprintStudioModal';
 import { BlueprintCornerDock } from './components/BlueprintCornerDock';
@@ -94,15 +121,66 @@ import {
 } from './services/skills';
 import { BriefingResearchHub, ActiveTimerItem } from './components/BriefingResearchHub';
 import { VoiceConversationHub } from './components/VoiceConversationHub';
-import type { TwoHandZoomOptions, TwoHandZoomSample } from './services/cameraGesture';
-import { HOLOGRAM_SEQUENCE, type HologramMode } from './services/hologramModels';
+import {
+  startCameraStream,
+  stopCameraStream,
+  type TwoHandZoomOptions,
+  type TwoHandZoomSample,
+} from './services/cameraGesture';
+import {
+  IRONMAN_WORKBENCH_SEQUENCE,
+  WEAPONS_WORKBENCH_SEQUENCE,
+  HOLOGRAM_LABELS,
+  type HologramMode,
+} from './services/hologramModels';
 import {
   startScreenShareSession,
   stopScreenShareSession,
   captureScreenFrameJpegBase64,
+  ScreenShareError,
+  isRunningInIframe,
 } from './services/screenShare';
+import {
+  executeComputerControl,
+  checkLocalBridgeStatus,
+  captureScreenViaBridge,
+  isLocalBridgeKnownConnected,
+  resolveAppLaunchTarget,
+  type ComputerControlPayload,
+  type ComputerControlResult,
+} from './services/computerControl';
+import { PcBridgeModal } from './components/PcBridgeModal';
+import { LiveDocumentWriter, type LiveDocumentState } from './components/LiveDocumentWriter';
 
-import { ArrowLeft, Play, Pause, SkipForward, X } from 'lucide-react';
+import {
+  ArrowLeft,
+  Play,
+  Pause,
+  SkipForward,
+  X,
+  Monitor,
+  MonitorOff,
+  Loader2,
+  ExternalLink,
+  AlertTriangle,
+  Laptop,
+  Send,
+  Mic,
+  MicOff,
+  MessageSquare,
+  ChevronDown,
+  ChevronUp,
+  CheckCircle2,
+  Compass,
+  Mail,
+  Calendar,
+  CheckSquare,
+  MessagesSquare,
+  Music,
+  PhoneCall,
+  Smartphone,
+  SlidersHorizontal,
+} from 'lucide-react';
 
 const CAMERA_SPREAD_GESTURE_OPTIONS: TwoHandZoomOptions = {
   minStableSpreadFrames: 3,
@@ -135,6 +213,26 @@ export default function App() {
   // Tab State
   const [activeTab, setActiveTab] = useState<'core' | 'briefing' | 'emails' | 'calendar' | 'chat' | 'music' | 'learning' | 'tasks' | 'android' | 'voice'>('core');
 
+  // Core Command Bar & Collapsible Chat Feed State
+  const [coreChatInput, setCoreChatInput] = useState('');
+  const [isCoreFeedOpen, setIsCoreFeedOpen] = useState(false);
+  const coreFeedEndRef = useRef<HTMLDivElement | null>(null);
+
+  // Global Non-Blocking Toast Feedback
+  const [appToast, setAppToast] = useState<{
+    id: number;
+    tone: 'success' | 'error' | 'info';
+    message: string;
+  } | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const showAppToast = useCallback((message: string, tone: 'success' | 'error' | 'info' = 'info') => {
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    setAppToast({ id: Date.now(), tone, message });
+    toastTimerRef.current = window.setTimeout(() => {
+      setAppToast(null);
+    }, 4500);
+  }, []);
+
   // YouTube Music State
   const [currentTrack, setCurrentTrack] = useState<MusicTrack | null>(null);
   const [isPlayingMusic, setIsPlayingMusic] = useState(false);
@@ -144,9 +242,120 @@ export default function App() {
 
   // Workspace Data State
   const [emails, setEmails] = useState<EmailMessage[]>([]);
+  const [sentEmails, setSentEmails] = useState<EmailMessage[]>([]);
   const [calendarEvents, setCalendarEvents] = useState<CalendarEvent[]>([]);
   const [tasks, setTasks] = useState<GoogleTask[]>([]);
   const [isLoadingWorkspace, setIsLoadingWorkspace] = useState(false);
+
+  const getFromHeader = useCallback(() => {
+    const currentUser = userRef.current;
+    if (!currentUser?.email) return undefined;
+    return currentUser.displayName
+      ? `${currentUser.displayName} <${currentUser.email}>`
+      : currentUser.email;
+  }, []);
+
+  const refreshSentEmailsQuietly = useCallback(() => {
+    void listSentEmails(12)
+      .then((list) => setSentEmails(list))
+      .catch(() => {});
+  }, []);
+
+  const handleAppOrderPlaced = useCallback(
+    (order: AppOrderPayload) => {
+      const formattedTime = new Date(order.timestamp || Date.now()).toLocaleString('de-DE', {
+        dateStyle: 'medium',
+        timeStyle: 'short',
+      });
+      const lines: string[] = [
+        `Neue Bestellung über die von J.A.R.V.I.S. erstellte App „${order.appTitle}“.`,
+        '',
+        `Absender: ${APP_ORDER_SENDER_EMAIL}`,
+        `Empfänger: ${APP_ORDER_RECIPIENT_EMAIL}`,
+        `App: ${order.appTitle}`,
+        `Zeitpunkt: ${formattedTime}`,
+      ];
+
+      if (order.summary) {
+        lines.push(`Aktion: ${order.summary}`);
+      }
+      if (order.total) {
+        lines.push(`Gesamtbetrag: ${order.total}`);
+      }
+
+      if (order.items.length > 0) {
+        lines.push('', 'Bestellte Artikel / Positionen:');
+        order.items.forEach((item, idx) => {
+          const details = [
+            item.quantity ? `Menge: ${item.quantity}` : '',
+            item.price ? `Preis: ${item.price}` : '',
+          ]
+            .filter(Boolean)
+            .join(', ');
+          lines.push(`${idx + 1}. ${item.name}${details ? ` (${details})` : ''}`);
+        });
+      }
+
+      const customerLines: string[] = [];
+      if (order.customerName) customerLines.push(`Name: ${order.customerName}`);
+      if (order.customerEmail) customerLines.push(`E-Mail: ${order.customerEmail}`);
+      if (order.customerPhone) customerLines.push(`Telefon: ${order.customerPhone}`);
+      if (order.address) customerLines.push(`Adresse: ${order.address}`);
+      if (order.note) customerLines.push(`Notiz: ${order.note}`);
+      if (customerLines.length > 0) {
+        lines.push('', 'Kundendaten:', ...customerLines);
+      }
+
+      if (order.fields.length > 0) {
+        const coveredValues = new Set(
+          [order.customerName, order.customerEmail, order.customerPhone, order.address, order.note].filter(Boolean)
+        );
+        const extraFields = order.fields.filter((f) => !coveredValues.has(f.value));
+        if (extraFields.length > 0) {
+          lines.push('', 'Weitere Bestellangaben:');
+          extraFields.forEach((f) => lines.push(`- ${f.label}: ${f.value}`));
+        }
+      }
+
+      lines.push('', 'Gesendet über J.A.R.V.I.S. App-Bestellweiterleitung.');
+
+      const draftSubject = `Neue Bestellung: ${order.appTitle}${order.total ? ` (${order.total})` : ''}`.slice(0, 180);
+      const draftBody = lines.join('\n');
+
+      setConfirmationReq({
+        type: 'send_email',
+        title: 'Bestell-E-Mail absenden',
+        description: `Bestellung aus „${order.appTitle}“ von ${APP_ORDER_SENDER_EMAIL} an ${APP_ORDER_RECIPIENT_EMAIL} senden:`,
+        emailDraft: {
+          from: APP_ORDER_SENDER_EMAIL,
+          to: APP_ORDER_RECIPIENT_EMAIL,
+          subject: draftSubject,
+          body: draftBody,
+        },
+        onConfirm: async (editedData) => {
+          const { sendEmail } = await import('./services/gmail');
+          const finalTo = (editedData?.to || APP_ORDER_RECIPIENT_EMAIL).trim();
+          const finalSubject = (editedData?.subject || draftSubject).trim();
+          const finalBody = (editedData?.body || draftBody).trim();
+          await sendEmail({
+            from: APP_ORDER_SENDER_EMAIL,
+            to: finalTo,
+            cc: editedData?.cc,
+            bcc: editedData?.bcc,
+            subject: finalSubject,
+            body: finalBody,
+            attachments: editedData?.attachments,
+          });
+          refreshSentEmailsQuietly();
+          addActionLog('email_sent', `Bestell-E-Mail aus „${order.appTitle}“ von ${APP_ORDER_SENDER_EMAIL} an ${finalTo}`);
+          setActionLogs(loadActionLogs());
+          playJarvisActionComplete();
+          voiceApiRef.current.speakText(`Bestellung wurde an ${finalTo} gesendet.`);
+        },
+      });
+    },
+    [refreshSentEmailsQuietly]
+  );
 
   // Memory, Habits & Personality State
   const [memories, setMemories] = useState<UserMemory[]>([]);
@@ -186,6 +395,14 @@ export default function App() {
 
   // Refs for timers, voice safety, and chat persistence across async boundaries
   const triggeredSystemEventsRef = useRef<Set<string>>(new Set());
+  const seenProactiveKeysRef = useRef<Set<string>>(loadSeenProactiveKeys());
+  const proactiveHistoryRef = useRef(loadProactiveHistory());
+  const proactiveEnabledRef = useRef<boolean>(loadProactiveEnabled());
+  const proactiveRunningRef = useRef<boolean>(false);
+  const emailBaselineDoneRef = useRef<boolean>(false);
+  const wasPcBridgeConnectedRef = useRef<boolean>(false);
+  const proactiveToastTimerRef = useRef<number | null>(null);
+  const [activeProactiveAlert, setActiveProactiveAlert] = useState<ProactiveAlertItem | null>(null);
   const activeTimersRef = useRef<number[]>([]);
   const voiceApiRef = useRef<{
     speakText: (text: string, preSynthesizedAudio?: { audioBase64?: string | null; format?: string }) => void;
@@ -220,7 +437,7 @@ export default function App() {
   const [websiteBuildPercent, setWebsiteBuildPercent] = useState(0);
   const [websiteBuildError, setWebsiteBuildError] = useState<string | null>(null);
   const [dockPopNonce, setDockPopNonce] = useState(0);
-  const [isCornerDockMinimized, setIsCornerDockMinimized] = useState(false);
+  const [isCornerDockMinimized, setIsCornerDockMinimized] = useState(true);
   const activeWebsiteRef = useRef<GeneratedWebsite | null>(null);
   activeWebsiteRef.current = activeWebsite;
 
@@ -243,15 +460,70 @@ export default function App() {
   // Webcam Context & Two-Hand Spread Gesture State (headless; zero self-view preview)
   const [isCameraEnabled, setIsCameraEnabled] = useState(true);
   const [isCameraAutoInit, setIsCameraAutoInit] = useState(true);
+  const [cameraPermissionState, setCameraPermissionState] = useState<
+    'prompt' | 'granted' | 'denied' | 'unknown'
+  >('prompt');
+  const [isCameraRequesting, setIsCameraRequesting] = useState(false);
+  const [cameraErrorMessage, setCameraErrorMessage] = useState<string | null>(null);
   const isCameraEnabledRef = useRef(true);
   isCameraEnabledRef.current = isCameraEnabled;
   const cameraCaptureRef = useRef<(() => string | null) | null>(null);
   const [isScreenShared, setIsScreenShared] = useState(false);
   const isScreenSharedRef = useRef(false);
   isScreenSharedRef.current = isScreenShared;
+  const [isScreenShareStarting, setIsScreenShareStarting] = useState(false);
+  const isScreenShareStartingRef = useRef(false);
+  const [screenShareError, setScreenShareError] = useState<{
+    message: string;
+    isIframeBlocked?: boolean;
+  } | null>(null);
+  const [isPcBridgeOpen, setIsPcBridgeOpen] = useState(false);
+  const [isPcBridgeConnected, setIsPcBridgeConnected] = useState(false);
+  const [liveDocument, setLiveDocument] = useState<LiveDocumentState | null>(null);
+  const liveDocumentRef = useRef<LiveDocumentState | null>(null);
+  liveDocumentRef.current = liveDocument;
+  const [virtualMouseHud, setVirtualMouseHud] = useState<{
+    visible: boolean;
+    x: number;
+    y: number;
+    clicking: boolean;
+    label?: string;
+  }>({ visible: false, x: 0, y: 0, clicking: false });
+  const [computerControlNotice, setComputerControlNotice] = useState<{
+    message: string;
+    actionUrl?: string;
+    actionLabel?: string;
+    needsBridgeSetup?: boolean;
+  } | null>(null);
+  const computerNoticeTimerRef = useRef<number | null>(null);
   const [isInsideSphereView, setIsInsideSphereView] = useState(false);
   const isInsideSphereViewRef = useRef(false);
   isInsideSphereViewRef.current = isInsideSphereView;
+  const [ironManUnlocked, setIronManUnlocked] = useState(false);
+  const ironManUnlockedRef = useRef(false);
+  ironManUnlockedRef.current = ironManUnlocked;
+  const [weaponsUnlocked, setWeaponsUnlocked] = useState(false);
+  const weaponsUnlockedRef = useRef(false);
+  weaponsUnlockedRef.current = weaponsUnlocked;
+  const [hiddenHologramItems, setHiddenHologramItems] = useState<HologramMode[]>([]);
+  const hiddenHologramItemsRef = useRef<HologramMode[]>([]);
+  hiddenHologramItemsRef.current = hiddenHologramItems;
+  const grabbedWeaponRef = useRef<HologramMode | null>(null);
+  const everUnlockedArsenalRef = useRef<{ weapons: boolean; ironMan: boolean }>({
+    weapons: false,
+    ironMan: false,
+  });
+  const dismissedArsenalRef = useRef<{
+    weapons: boolean;
+    ironMan: boolean;
+    lastWeaponMode: HologramMode;
+    lastIronManMode: HologramMode;
+  }>({
+    weapons: false,
+    ironMan: false,
+    lastWeaponMode: 'weapons',
+    lastIronManMode: 'arsenal',
+  });
   const [hologramMode, setHologramMode] = useState<HologramMode>('sphere');
   const hologramModeRef = useRef<HologramMode>('sphere');
   hologramModeRef.current = hologramMode;
@@ -266,9 +538,215 @@ export default function App() {
     cameraCaptureRef.current = fn;
   }, []);
 
+  useEffect(() => {
+    let active = true;
+    if (typeof navigator !== 'undefined' && navigator.permissions?.query) {
+      navigator.permissions
+        .query({ name: 'camera' as PermissionName })
+        .then((status) => {
+          if (!active) return;
+          const mapState = (s: string): 'prompt' | 'granted' | 'denied' | 'unknown' =>
+            s === 'granted' ? 'granted' : s === 'denied' ? 'denied' : s === 'prompt' ? 'prompt' : 'unknown';
+          setCameraPermissionState(mapState(status.state));
+          status.onchange = () => {
+            if (!active) return;
+            setCameraPermissionState(mapState(status.state));
+          };
+        })
+        .catch(() => {
+          if (active) setCameraPermissionState('unknown');
+        });
+    }
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const requestCameraPermission = useCallback(async (): Promise<boolean> => {
+    if (isCameraRequesting) return false;
+    setIsCameraRequesting(true);
+    setCameraErrorMessage(null);
+    try {
+      const probeStream = await startCameraStream('user');
+      stopCameraStream(probeStream);
+      setCameraPermissionState('granted');
+      setIsCameraAutoInit(false);
+      setIsCameraEnabled(true);
+      liveVoiceCameraSyncRef.current(true);
+      showAppToast('Kamerazugriff erlaubt — Kamera aktiviert.', 'success');
+      playJarvisActionComplete();
+      return true;
+    } catch (err: any) {
+      const msg =
+        err?.message ||
+        'Kamerazugriff wurde verweigert. Bitte erlaube die Kamera in den Browser-Einstellungen.';
+      if (/verweigert|denied|notallowed/i.test(msg)) {
+        setCameraPermissionState('denied');
+      }
+      setCameraErrorMessage(msg);
+      setIsCameraAutoInit(false);
+      setIsCameraEnabled(false);
+      liveVoiceCameraSyncRef.current(false);
+      return false;
+    } finally {
+      setIsCameraRequesting(false);
+    }
+  }, [isCameraRequesting, showAppToast]);
+
   const handleCameraAutoFailed = useCallback(() => {
+    // Keep UI free of error popup on auto-init failure, but do not hard-disable camera intent if user explicitly enables later
     setIsCameraEnabled(false);
     setIsCameraAutoInit(false);
+  }, []);
+
+  const resolveHologramItemTarget = useCallback((rawInput: string): HologramMode | null => {
+    const clean = String(rawInput || '').toLowerCase().trim();
+    if (!clean) return null;
+    if (clean === 'weapon_pistol' || /\b(?:pistole?|handfeuerwaffe|knarre|glock)\b/i.test(clean)) {
+      return 'weapon_pistol';
+    }
+    if (clean === 'weapon_sniper' || /\b(?:sniper|scharfschütze(?:ngewehr)?|scharschütze)\b/i.test(clean)) {
+      return 'weapon_sniper';
+    }
+    if (clean === 'weapon_bomb' || /\b(?:bombe|sprengsatz|c4)\b/i.test(clean)) {
+      return 'weapon_bomb';
+    }
+    if (clean === 'weapon_rifle' || /\b(?:sturmgewehr|gewehr|rifle|maschinengewehr)\b/i.test(clean)) {
+      return 'weapon_rifle';
+    }
+    if (clean === 'weapon_grenade' || /\b(?:granate|handgranate|splittergranate)\b/i.test(clean)) {
+      return 'weapon_grenade';
+    }
+    if (clean === 'reactor' || /\b(?:arc\s*-?\s*reactor|reaktor|herzstück)\b/i.test(clean)) {
+      return 'reactor';
+    }
+    if (clean === 'ironman' || /\b(?:mark\s*85|anzug|rüstung|suit|iron\s*-?\s*man)\b/i.test(clean)) {
+      return 'ironman';
+    }
+    if (clean === 'hand' || /\b(?:repulsor\s*-?\s*hand|repulsor|handschuh|hand)\b/i.test(clean)) {
+      return 'hand';
+    }
+    if (clean === 'boots' || /\b(?:flugstiefel|stiefel|schuhe|boots)\b/i.test(clean)) {
+      return 'boots';
+    }
+    if (clean === 'current' || /\b(?:diese\s+waffe|eine\s+waffe|waffe|dieses?\s+teil|das\s+hier|das)\b/i.test(clean)) {
+      if (grabbedWeaponRef.current) return grabbedWeaponRef.current;
+      const cur = hologramModeRef.current;
+      if (cur !== 'sphere' && cur !== 'weapons' && cur !== 'arsenal') return cur;
+      if (weaponsUnlockedRef.current) {
+        const firstWeapon = WEAPONS_WORKBENCH_SEQUENCE.find(
+          (m) => m !== 'weapons' && !hiddenHologramItemsRef.current.includes(m)
+        );
+        if (firstWeapon) return firstWeapon;
+      }
+      if (ironManUnlockedRef.current) {
+        const firstIron = IRONMAN_WORKBENCH_SEQUENCE.find(
+          (m) => m !== 'arsenal' && !hiddenHologramItemsRef.current.includes(m)
+        );
+        if (firstIron) return firstIron;
+      }
+    }
+    return null;
+  }, []);
+
+  const removeHologramItemByMode = useCallback((rawTarget: HologramMode | string): HologramMode | null => {
+    const target = resolveHologramItemTarget(String(rawTarget || 'current'));
+    if (!target || target === 'sphere' || target === 'weapons' || target === 'arsenal') {
+      return null;
+    }
+
+    const nextHidden = hiddenHologramItemsRef.current.includes(target)
+      ? hiddenHologramItemsRef.current
+      : [...hiddenHologramItemsRef.current, target];
+    hiddenHologramItemsRef.current = nextHidden;
+    setHiddenHologramItems(nextHidden);
+
+    if (grabbedWeaponRef.current === target) {
+      grabbedWeaponRef.current = null;
+    }
+
+    const weaponSingles = WEAPONS_WORKBENCH_SEQUENCE.filter((m) => m !== 'weapons');
+    const ironSingles = IRONMAN_WORKBENCH_SEQUENCE.filter((m) => m !== 'arsenal');
+    const isWeaponTarget = weaponSingles.includes(target);
+    const isIronTarget = ironSingles.includes(target);
+
+    if (isWeaponTarget) {
+      const remainingWeapons = weaponSingles.filter((m) => !nextHidden.includes(m));
+      if (remainingWeapons.length === 0) {
+        dismissedArsenalRef.current.weapons = true;
+        setWeaponsUnlocked(false);
+        weaponsUnlockedRef.current = false;
+        setHologramMode(ironManUnlockedRef.current ? 'arsenal' : 'sphere');
+      } else if (hologramModeRef.current === target) {
+        setHologramMode('weapons');
+      }
+    } else if (isIronTarget) {
+      const remainingIron = ironSingles.filter((m) => !nextHidden.includes(m));
+      if (remainingIron.length === 0) {
+        dismissedArsenalRef.current.ironMan = true;
+        setIronManUnlocked(false);
+        ironManUnlockedRef.current = false;
+        setHologramMode(weaponsUnlockedRef.current ? 'weapons' : 'sphere');
+      } else if (hologramModeRef.current === target) {
+        setHologramMode('arsenal');
+      }
+    }
+
+    playJarvisActionComplete();
+    return target;
+  }, [resolveHologramItemTarget]);
+
+  const restoreAllHologramItems = useCallback(() => {
+    const hadHiddenWeapons = hiddenHologramItemsRef.current.some((m) =>
+      WEAPONS_WORKBENCH_SEQUENCE.includes(m)
+    );
+    const hadHiddenIron = hiddenHologramItemsRef.current.some((m) =>
+      IRONMAN_WORKBENCH_SEQUENCE.includes(m)
+    );
+
+    hiddenHologramItemsRef.current = [];
+    setHiddenHologramItems([]);
+
+    const restoreWeapons =
+      dismissedArsenalRef.current.weapons ||
+      everUnlockedArsenalRef.current.weapons ||
+      hadHiddenWeapons ||
+      (!dismissedArsenalRef.current.ironMan &&
+        !everUnlockedArsenalRef.current.ironMan &&
+        !hadHiddenIron &&
+        !weaponsUnlockedRef.current);
+    const restoreIronMan =
+      dismissedArsenalRef.current.ironMan ||
+      everUnlockedArsenalRef.current.ironMan ||
+      hadHiddenIron;
+
+    if (restoreWeapons) {
+      setWeaponsUnlocked(true);
+      weaponsUnlockedRef.current = true;
+      dismissedArsenalRef.current.weapons = false;
+      everUnlockedArsenalRef.current.weapons = true;
+    }
+    if (restoreIronMan) {
+      setIronManUnlocked(true);
+      ironManUnlockedRef.current = true;
+      dismissedArsenalRef.current.ironMan = false;
+      everUnlockedArsenalRef.current.ironMan = true;
+    }
+
+    setActiveTab('core');
+    const preferredMode: HologramMode =
+      restoreWeapons && (!restoreIronMan || !IRONMAN_WORKBENCH_SEQUENCE.includes(hologramModeRef.current))
+        ? dismissedArsenalRef.current.lastWeaponMode || 'weapons'
+        : restoreIronMan
+          ? dismissedArsenalRef.current.lastIronManMode || 'arsenal'
+          : 'weapons';
+    setHologramMode(preferredMode);
+
+    if (!isCameraEnabledRef.current) {
+      setIsCameraAutoInit(true);
+      setIsCameraEnabled(true);
+    }
+    playJarvisActionComplete();
   }, []);
 
   const handleResetSphereView = useCallback(() => {
@@ -359,6 +837,18 @@ export default function App() {
     return [createInitialGreetingMessage()];
   });
 
+  useEffect(() => {
+    if (isCoreFeedOpen) {
+      coreFeedEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    }
+  }, [messages.length, isCoreFeedOpen]);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    };
+  }, []);
+
   const websiteVersions = React.useMemo(
     () => messages.filter((m) => Boolean(m.website)).map((m) => m.website!),
     [messages]
@@ -417,9 +907,14 @@ export default function App() {
     stopScreenShareSession();
     isScreenSharedRef.current = false;
     setIsScreenShared(false);
+    setScreenShareError(null);
   }, []);
 
   const startScreenShare = useCallback(async (): Promise<boolean> => {
+    if (isScreenShareStartingRef.current) return false;
+    isScreenShareStartingRef.current = true;
+    setIsScreenShareStarting(true);
+    setScreenShareError(null);
     try {
       await startScreenShareSession(() => {
         isScreenSharedRef.current = false;
@@ -427,21 +922,30 @@ export default function App() {
       });
       isScreenSharedRef.current = true;
       setIsScreenShared(true);
+      setScreenShareError(null);
       playJarvisActionComplete();
       return true;
     } catch (err: any) {
       isScreenSharedRef.current = false;
       setIsScreenShared(false);
       const msg = err?.message || 'Bildschirmfreigabe konnte nicht gestartet werden.';
+      const isIframeBlocked =
+        err instanceof ScreenShareError
+          ? err.code === 'IFRAME_BLOCKED'
+          : isRunningInIframe();
+      setScreenShareError({ message: msg, isIframeBlocked });
       appendMessagesToChat(activeChatIdRef.current, [
         {
           id: createUniqueMessageId('jarvis-screen'),
           sender: 'jarvis',
-          text: `${msg} Tipp: Klicke oben rechts auf „Bildschirm teilen“, um die Freigabe direkt im Browser zu erlauben.`,
+          text: msg,
           timestamp: new Date().toISOString(),
         },
       ]);
       return false;
+    } finally {
+      isScreenShareStartingRef.current = false;
+      setIsScreenShareStarting(false);
     }
   }, [appendMessagesToChat]);
 
@@ -454,14 +958,145 @@ export default function App() {
   }, [startScreenShare, stopScreenShare]);
 
   useEffect(() => {
+    const syncBridge = () => {
+      void checkLocalBridgeStatus(600).then((st) => {
+        setIsPcBridgeConnected(st.connected);
+      });
+    };
+    syncBridge();
+    window.addEventListener('focus', syncBridge);
+    const onLiveWriteDoc = (ev: Event) => {
+      const detail = (ev as CustomEvent<{
+        text?: string;
+        appName?: string;
+        title?: string;
+        openOnly?: boolean;
+      }>).detail;
+      if (!detail) return;
+      setLiveDocument({
+        id: `doc-${Date.now()}`,
+        title: detail.title || (detail.appName ? `${detail.appName}-Dokument` : 'Word-Dokument'),
+        appName: detail.appName || 'Word',
+        fullText: String(detail.text || ''),
+        openOnly: Boolean(detail.openOnly),
+      });
+    };
+    let cursorHideTimer: number | undefined;
+    let cursorClickTimer: number | undefined;
+    const onVirtualCursor = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ x: number; y: number; click?: boolean; label?: string }>).detail;
+      if (!detail) return;
+      setVirtualMouseHud({
+        visible: true,
+        x: detail.x,
+        y: detail.y,
+        clicking: Boolean(detail.click),
+        label: detail.label,
+      });
+      if (cursorHideTimer) window.clearTimeout(cursorHideTimer);
+      if (cursorClickTimer) window.clearTimeout(cursorClickTimer);
+      if (detail.click) {
+        cursorClickTimer = window.setTimeout(() => {
+          setVirtualMouseHud((prev) => ({ ...prev, clicking: false }));
+        }, 260);
+      }
+      cursorHideTimer = window.setTimeout(() => {
+        setVirtualMouseHud((prev) => ({ ...prev, visible: false }));
+      }, 3600);
+    };
+    window.addEventListener('jarvis-live-write-document', onLiveWriteDoc);
+    window.addEventListener('jarvis-virtual-cursor', onVirtualCursor);
+    const bridgeHeartbeat = window.setInterval(syncBridge, 7000);
     return () => {
+      window.clearInterval(bridgeHeartbeat);
+      window.removeEventListener('focus', syncBridge);
+      window.removeEventListener('jarvis-live-write-document', onLiveWriteDoc);
+      window.removeEventListener('jarvis-virtual-cursor', onVirtualCursor);
       stopScreenShareSession();
+      if (computerNoticeTimerRef.current) window.clearTimeout(computerNoticeTimerRef.current);
+      if (cursorHideTimer) window.clearTimeout(cursorHideTimer);
+      if (cursorClickTimer) window.clearTimeout(cursorClickTimer);
     };
   }, []);
 
   // Safety Confirmation Dialog State
   const [confirmationReq, setConfirmationReq] = useState<ConfirmationRequest | null>(null);
   const [isConfirmingAction] = useState(false);
+
+  const runComputerControlAction = useCallback(
+    async (payload: ComputerControlPayload): Promise<ComputerControlResult> => {
+      if (
+        payload.action === 'system_control' &&
+        (payload.systemAction === 'shutdown' || payload.systemAction === 'restart')
+      ) {
+        const isRestart = payload.systemAction === 'restart';
+        setConfirmationReq({
+          type: 'chat_action',
+          title: isRestart ? 'Computer neu starten?' : 'Computer herunterfahren?',
+          description: isRestart
+            ? 'Möchtest du deinen Computer jetzt in 5 Sekunden neu starten?'
+            : 'Möchtest du deinen Computer jetzt in 5 Sekunden herunterfahren?',
+          onConfirm: async () => {
+            const res = await executeComputerControl(payload);
+            if (res.viaBridge) setIsPcBridgeConnected(true);
+            showAppToast(res.message, res.ok ? 'success' : 'error');
+            addActionLog('task_created', `Computer-Steuerung: ${res.message}`);
+            setActionLogs(loadActionLogs());
+          },
+        });
+        return {
+          ok: true,
+          message: isRestart
+            ? 'Bitte bestätige kurz den Neustart des Computers.'
+            : 'Bitte bestätige kurz das Herunterfahren des Computers.',
+        };
+      }
+
+      const ccResult = await executeComputerControl(payload, {
+        onToggleMedia: (cmd) => {
+          if (cmd === 'next') handlePlayNextFromQueue();
+          else if (cmd === 'stop') handleStopAndCloseMusic();
+          else handleTogglePlayPauseMusic();
+        },
+        onRequestScreenShare: startScreenShare,
+        onEnableCamera: () => {
+          void requestCameraPermission();
+        },
+        isCameraEnabled: isCameraEnabledRef.current,
+      });
+
+      if (ccResult.viaBridge) {
+        setIsPcBridgeConnected(true);
+      }
+
+      if (computerNoticeTimerRef.current) {
+        window.clearTimeout(computerNoticeTimerRef.current);
+        computerNoticeTimerRef.current = null;
+      }
+
+      if (ccResult.needsUserClickUrl || ccResult.needsBridgeSetup || !ccResult.ok) {
+        setComputerControlNotice({
+          message: ccResult.message,
+          actionUrl: ccResult.needsUserClickUrl,
+          actionLabel: ccResult.needsUserClickLabel,
+          needsBridgeSetup: ccResult.needsBridgeSetup,
+        });
+        computerNoticeTimerRef.current = window.setTimeout(() => {
+          setComputerControlNotice(null);
+        }, 16000);
+      } else {
+        setComputerControlNotice(null);
+      }
+
+      addActionLog('task_created', `Computer-Steuerung: ${ccResult.message}`);
+      setActionLogs(loadActionLogs());
+      if (ccResult.ok) {
+        playJarvisActionComplete();
+      }
+      return ccResult;
+    },
+    [requestCameraPermission, showAppToast, startScreenShare]
+  );
 
   const handlePersonalityChange = useCallback((next: PersonalityConfig) => {
     const saved = savePersonalityConfig(next);
@@ -756,8 +1391,9 @@ export default function App() {
 
     setIsLoadingWorkspace(true);
     try {
-      const [fetchedEmails, fetchedEvents, fetchedTasks] = await Promise.allSettled([
+      const [fetchedEmails, fetchedSentEmails, fetchedEvents, fetchedTasks] = await Promise.allSettled([
         listEmails(15),
+        listSentEmails(12),
         listCalendarEvents(7),
         listGoogleTasks(),
       ]);
@@ -769,6 +1405,9 @@ export default function App() {
       if (fetchedEmails.status === 'fulfilled') {
         emailList = fetchedEmails.value;
         setEmails(emailList);
+      }
+      if (fetchedSentEmails.status === 'fulfilled') {
+        setSentEmails(fetchedSentEmails.value);
       }
       if (fetchedEvents.status === 'fulfilled') {
         eventList = fetchedEvents.value;
@@ -795,23 +1434,24 @@ export default function App() {
     }
   };
 
-  // Periodic background email scan for urgent/emergency emails
+  // Periodic silent Workspace sync (keeps calendar/emails fresh without speaking unsolicited triage)
   useEffect(() => {
     if (!user || !hasWorkspaceToken) return;
     const interval = setInterval(() => {
-      loadWorkspaceData(true);
-    }, 180000); // Check every 3 minutes
+      void loadWorkspaceData(false);
+    }, 180000); // Sync quietly every 3 minutes
     return () => clearInterval(interval);
   }, [user, hasWorkspaceToken]);
 
-  // Login handler
-  const handleLogin = async () => {
+  // Login handler (returns true when a fresh Workspace OAuth token was granted)
+  const handleLogin = async (): Promise<boolean> => {
     setIsLoggingIn(true);
     try {
       const result = await googleSignIn();
       if (result) {
         setUser(result.user);
-        setHasWorkspaceToken(Boolean(result.accessToken));
+        const grantedWorkspace = Boolean(result.accessToken);
+        setHasWorkspaceToken(grantedWorkspace);
         await ensureUserProfile(result.user).catch(() => {});
         const currentId = activeChatIdRef.current;
         const currentMsgs = messagesCacheRef.current.get(currentId) || [];
@@ -821,9 +1461,12 @@ export default function App() {
         if (result.accessToken) {
           loadWorkspaceData();
         }
+        return grantedWorkspace;
       }
+      return false;
     } catch (err: any) {
       console.error('Google Sign in failed:', err);
+      return false;
     } finally {
       setIsLoggingIn(false);
     }
@@ -836,6 +1479,7 @@ export default function App() {
     setUser(null);
     setHasWorkspaceToken(false);
     setEmails([]);
+    setSentEmails([]);
     setCalendarEvents([]);
     setTasks([]);
     const newId = createNewChatId();
@@ -850,7 +1494,7 @@ export default function App() {
     setChatSessions(loadLocalChats().map((c) => c.session));
   };
 
-  // Create a brand new chat session
+  // Create a brand new chat session and always return cleanly to the Core Sphere ("der Kreis")
   const handleNewChat = useCallback(() => {
     const newId = createNewChatId();
     const fresh = [createInitialGreetingMessage()];
@@ -860,7 +1504,28 @@ export default function App() {
     setMessages(fresh);
     setActiveWebsite(null);
     setStudioWebsite(null);
+    setWebsiteBuildError(null);
+    setIsBlueprintStudioOpen(false);
+    setBlueprintBuildError(null);
+    activeKundenAnfrageRef.current = null;
     setActiveTab('core');
+    setHologramMode('sphere');
+    setIronManUnlocked(false);
+    ironManUnlockedRef.current = false;
+    setWeaponsUnlocked(false);
+    weaponsUnlockedRef.current = false;
+    setHiddenHologramItems([]);
+    hiddenHologramItemsRef.current = [];
+    grabbedWeaponRef.current = null;
+    everUnlockedArsenalRef.current = { weapons: false, ironMan: false };
+    dismissedArsenalRef.current = {
+      weapons: false,
+      ironMan: false,
+      lastWeaponMode: 'weapons',
+      lastIronManMode: 'arsenal',
+    };
+    setIsInsideSphereView(false);
+    isInsideSphereViewRef.current = false;
     playJarvisActionComplete();
   }, []);
 
@@ -905,11 +1570,21 @@ export default function App() {
     []
   );
 
-  // Delete a chat session from account / localStorage
+  // Delete a chat session permanently from UI, localStorage, and Firestore account
   const handleDeleteChat = useCallback(
     async (chatId: string) => {
+      if (!chatId) return;
       const currentUser = userRef.current;
+      const wasActive = activeChatIdRef.current === chatId;
       messagesCacheRef.current.delete(chatId);
+
+      // Always clear local copy immediately so deleted chats never linger locally
+      const remainingLocal = deleteLocalChat(chatId);
+      setChatSessions((prev) => prev.filter((s) => s.id !== chatId));
+
+      if (wasActive) {
+        handleNewChat();
+      }
 
       if (currentUser) {
         try {
@@ -918,18 +1593,35 @@ export default function App() {
           console.warn('Failed to delete account chat:', err);
         }
       } else {
-        const remaining = deleteLocalChat(chatId);
-        setChatSessions(remaining.map((c) => c.session));
-      }
-
-      if (activeChatIdRef.current === chatId) {
-        handleNewChat();
+        setChatSessions(remainingLocal.map((c) => c.session));
       }
     },
     [handleNewChat]
   );
 
-  // Clear current chat by starting a clean new session
+  // Delete all saved chat sessions cleanly
+  const handleDeleteAllChats = useCallback(async () => {
+    const currentUser = userRef.current;
+    const idsToDelete = Array.from(
+      new Set([
+        ...chatSessions.map((c) => c.id),
+        ...loadLocalChats().map((c) => c.session.id),
+      ])
+    ).filter(Boolean);
+
+    messagesCacheRef.current.clear();
+    deleteAllLocalChats();
+    setChatSessions([]);
+    handleNewChat();
+
+    if (currentUser && idsToDelete.length > 0) {
+      await Promise.allSettled(
+        idsToDelete.map((id) => deleteAccountChat(currentUser.uid, id))
+      );
+    }
+  }, [chatSessions, handleNewChat]);
+
+  // Clear current chat by starting a clean new session with the Core Sphere
   const handleClearChat = useCallback(() => {
     const newId = createNewChatId();
     const fresh: ChatMessage[] = [
@@ -946,6 +1638,28 @@ export default function App() {
     setMessages(fresh);
     setActiveWebsite(null);
     setStudioWebsite(null);
+    setWebsiteBuildError(null);
+    setIsBlueprintStudioOpen(false);
+    setBlueprintBuildError(null);
+    activeKundenAnfrageRef.current = null;
+    setActiveTab('core');
+    setHologramMode('sphere');
+    setIronManUnlocked(false);
+    ironManUnlockedRef.current = false;
+    setWeaponsUnlocked(false);
+    weaponsUnlockedRef.current = false;
+    setHiddenHologramItems([]);
+    hiddenHologramItemsRef.current = [];
+    grabbedWeaponRef.current = null;
+    everUnlockedArsenalRef.current = { weapons: false, ironMan: false };
+    dismissedArsenalRef.current = {
+      weapons: false,
+      ironMan: false,
+      lastWeaponMode: 'weapons',
+      lastIronManMode: 'arsenal',
+    };
+    setIsInsideSphereView(false);
+    isInsideSphereViewRef.current = false;
     playJarvisActionComplete();
   }, []);
 
@@ -1061,16 +1775,16 @@ export default function App() {
       setWebsiteBuildError(null);
       setWebsiteBuildBytes(0);
       setWebsiteBuildPercent(8);
-      setIsCornerDockMinimized(false);
+      setIsCornerDockMinimized(true);
       setDockPopNonce((n) => n + 1);
       voiceApiRef.current.setIsThinking(false);
 
       const startReply = isUpdate
-        ? 'Alles klar, ich überarbeite die Website. Unten rechts läuft der Fortschritt.'
-        : 'Gestartet. Unten rechts läuft der Fortschritt, ich melde mich sobald alles steht.';
+        ? 'Alles klar, ich überarbeite die Website. Oben rechts erscheint der Knopf.'
+        : 'Gestartet. Oben rechts läuft der Bau im kompakten Knopf.';
       const startSpeech = isUpdate
-        ? 'Gestartet. Unten rechts siehst du den Fortschritt.'
-        : 'Gestartet. Unten rechts erscheint die Vorschau mit Prozentangabe.';
+        ? 'Gestartet. Oben rechts aktualisiere ich den Website-Knopf.'
+        : 'Gestartet. Oben rechts entsteht deine Website als kompakter Knopf.';
 
       appendMessagesToChat(targetChatId, [
         {
@@ -1099,7 +1813,7 @@ export default function App() {
             })),
             stream: true,
           }),
-          signal: AbortSignal.timeout(120000),
+          signal: AbortSignal.timeout(150000),
         });
 
         let data: any = {};
@@ -1115,29 +1829,26 @@ export default function App() {
               if (!line.startsWith('data:')) continue;
               const jsonStr = line.slice(5).trim();
               if (!jsonStr) continue;
+              let evt: any;
               try {
-                const evt = JSON.parse(jsonStr);
-                if (evt.type === 'progress') {
-                  if (typeof evt.chars === 'number') {
-                    setWebsiteBuildBytes(evt.chars);
-                  }
-                  if (typeof evt.percent === 'number') {
-                    setWebsiteBuildPercent((prev) =>
-                      Math.max(prev, Math.min(99, Math.round(evt.percent)))
-                    );
-                  }
-                } else if (evt.type === 'done') {
-                  setWebsiteBuildPercent(100);
-                  data = evt;
-                } else if (evt.type === 'error') {
-                  throw new Error(evt.error || 'Website konnte nicht generiert werden.');
+                evt = JSON.parse(jsonStr);
+              } catch {
+                continue;
+              }
+              if (evt.type === 'progress') {
+                if (typeof evt.chars === 'number') {
+                  setWebsiteBuildBytes(evt.chars);
                 }
-              } catch (parseErr: any) {
-                if (parseErr?.message && parseErr.message !== 'Unexpected end of JSON input') {
-                  if (!String(parseErr.message).includes('JSON')) {
-                    throw parseErr;
-                  }
+                if (typeof evt.percent === 'number') {
+                  setWebsiteBuildPercent((prev) =>
+                    Math.max(prev, Math.min(99, Math.round(evt.percent)))
+                  );
                 }
+              } else if (evt.type === 'done') {
+                setWebsiteBuildPercent(100);
+                data = evt;
+              } else if (evt.type === 'error') {
+                throw new Error(evt.error || 'Website konnte nicht generiert werden.');
               }
             }
           };
@@ -1178,14 +1889,14 @@ export default function App() {
         if (activeChatIdRef.current === targetChatId) {
           setActiveWebsite(builtSite);
         }
-        setIsCornerDockMinimized(false);
+        setIsCornerDockMinimized(true);
         setDockPopNonce((n) => n + 1);
         playJarvisActionComplete();
 
-        const replyText = `Fertig. "${builtSite.title}" ist unten rechts bereit: ${builtSite.summary}`;
+        const replyText = `Fertig. "${builtSite.title}" ist oben rechts als kompakter Knopf bereit: ${builtSite.summary}`;
         const speechText = isUpdate
-          ? 'Fertig. Die aktualisierte Website ist jetzt unten rechts sichtbar.'
-          : 'Fertig. Die Website ist jetzt unten rechts einsatzbereit.';
+          ? 'Fertig. Die aktualisierte Website liegt oben rechts als Knopf bereit.'
+          : 'Fertig. Die Website liegt oben rechts als Knopf bereit.';
 
         appendMessagesToChat(targetChatId, [
           {
@@ -1288,24 +1999,23 @@ export default function App() {
               if (!line.startsWith('data:')) continue;
               const jsonStr = line.slice(5).trim();
               if (!jsonStr) continue;
+              let evt: any;
               try {
-                const evt = JSON.parse(jsonStr);
-                if (evt.type === 'progress') {
-                  if (typeof evt.percent === 'number') {
-                    setBlueprintBuildPercent((prev) =>
-                      Math.max(prev, Math.min(99, Math.round(evt.percent)))
-                    );
-                  }
-                } else if (evt.type === 'done') {
-                  setBlueprintBuildPercent(100);
-                  data = evt;
-                } else if (evt.type === 'error') {
-                  throw new Error(evt.error || 'Bauplan konnte nicht erstellt werden.');
+                evt = JSON.parse(jsonStr);
+              } catch {
+                continue;
+              }
+              if (evt.type === 'progress') {
+                if (typeof evt.percent === 'number') {
+                  setBlueprintBuildPercent((prev) =>
+                    Math.max(prev, Math.min(99, Math.round(evt.percent)))
+                  );
                 }
-              } catch (parseErr: any) {
-                if (parseErr?.message && !String(parseErr.message).includes('JSON')) {
-                  throw parseErr;
-                }
+              } else if (evt.type === 'done') {
+                setBlueprintBuildPercent(100);
+                data = evt;
+              } else if (evt.type === 'error') {
+                throw new Error(evt.error || 'Bauplan konnte nicht erstellt werden.');
               }
             }
           };
@@ -1588,11 +2298,42 @@ export default function App() {
       if (!isSystemEvent) {
         const cleanLower = text.toLowerCase().trim();
         if (
+          /^(?:neuer\s+chat|neuen\s+chat(?:\s+(?:machen|starten|erstellen|öffnen|anlegen))?|(?:mach|starte|erstell(?:e)?|öffne|leg(?:e)?)\s+(?:einen\s+)?neuen\s+chat|new\s+chat)$/i.test(
+            cleanLower
+          )
+        ) {
+          handleNewChat();
+          voiceApiRef.current.speakText('Neuer Chat gestartet. Der Kreis ist wieder aktiv.');
+          return;
+        }
+
+        if (
+          cleanLower === 'alle chats löschen' ||
+          cleanLower === 'alle verläufe löschen' ||
+          cleanLower === 'lösche alle chats'
+        ) {
+          void handleDeleteAllChats();
+          voiceApiRef.current.speakText('Alle gespeicherten Chats wurden gelöscht.');
+          return;
+        }
+
+        if (
           cleanLower === 'chat löschen' ||
+          cleanLower === 'diesen chat löschen' ||
+          cleanLower === 'aktuellen chat löschen' ||
           cleanLower === 'lösche den chat' ||
-          cleanLower === 'chat leeren' ||
+          cleanLower === 'lösch den chat' ||
           cleanLower === 'verlauf löschen' ||
-          cleanLower === 'chatverlauf löschen' ||
+          cleanLower === 'chatverlauf löschen'
+        ) {
+          void handleDeleteChat(targetChatId);
+          voiceApiRef.current.speakText('Chat gelöscht. Ein neuer Chat ist bereit.');
+          return;
+        }
+
+        if (
+          cleanLower === 'chat leeren' ||
+          cleanLower === 'verlauf leeren' ||
           cleanLower === 'clear chat'
         ) {
           handleClearChat();
@@ -1688,7 +2429,16 @@ export default function App() {
                 const finalTo = (editedData?.to || activeInquiry.senderEmail || '').trim();
                 const finalSubject = editedData?.subject || draftSubject;
                 const finalBody = editedData?.body || activeInquiry.result.draft;
-                await sendEmail({ to: finalTo, subject: finalSubject, body: finalBody });
+                await sendEmail({
+                  to: finalTo,
+                  cc: editedData?.cc,
+                  bcc: editedData?.bcc,
+                  from: getFromHeader(),
+                  subject: finalSubject,
+                  body: finalBody,
+                  attachments: editedData?.attachments,
+                });
+                refreshSentEmailsQuietly();
                 activeKundenAnfrageRef.current = null;
                 addActionLog('email_sent', `Kundenanfrage beantwortet an ${finalTo}: "${finalSubject}"`);
                 setActionLogs(loadActionLogs());
@@ -1940,22 +2690,70 @@ export default function App() {
 
           if (
             !isWorkspaceMutation &&
-            /(?:was\s+steht\s+im\s+kalender|welche\s+termine|nächster\s+termin|meine\s+termine|kalenderstatus)\b/i.test(cleanLower)
+            /(?:was\s+(?:steht|habe\s+ich|hab\s+ich|ist)\s+(?:heute\s+|morgen\s+|übermorgen\s+|diese\s+woche\s+|am\s+\w+\s+)?im\s+kalender|welche\s+(?:termine|sachen)|nächster\s+termin|meine\s+termine|kalender\s*(?:abrufen|prüfen|checken|zeigen|auslesen|lesen)|rufe?\s+(?:meinen\s+)?kalender\s+ab|kalenderstatus|termine\s+(?:heute|morgen|übermorgen|abrufen|anzeigen)|schau\s+in\s+(?:meinen\s+)?kalender)\b/i.test(cleanLower)
           ) {
             const token = await getAccessToken().catch(() => null);
             let eventsToUse = calendarEvents;
-            if (token && eventsToUse.length === 0) {
-              eventsToUse = await listCalendarEvents(7).catch(() => []);
-              if (eventsToUse.length > 0) {
-                setCalendarEvents(eventsToUse);
-              }
+            if (token) {
+              eventsToUse = await listCalendarEvents(14).catch(() => calendarEvents);
+              setCalendarEvents(eventsToUse);
             }
-            const nextEv = eventsToUse[0];
+            const getBerlinDayKey = (d: Date) =>
+              new Intl.DateTimeFormat('en-CA', {
+                timeZone: 'Europe/Berlin',
+                year: 'numeric',
+                month: '2-digit',
+                day: '2-digit',
+              }).format(d);
+            const wantsTomorrow = /\bmorgen\b/i.test(cleanLower);
+            const wantsDayAfter = /\bübermorgen\b/i.test(cleanLower);
+            const wantsToday = /\bheute\b/i.test(cleanLower);
+            let filtered = eventsToUse;
+            let dayLabel = 'in den nächsten Tagen';
+            if (wantsTomorrow || wantsDayAfter || wantsToday) {
+              const offsetDays = wantsDayAfter ? 2 : wantsTomorrow ? 1 : 0;
+              const targetDayKey = getBerlinDayKey(new Date(Date.now() + offsetDays * 86400000));
+              dayLabel = wantsDayAfter ? 'übermorgen' : wantsTomorrow ? 'morgen' : 'heute';
+              filtered = eventsToUse.filter((ev) => {
+                const raw = ev.start?.dateTime || ev.start?.date || '';
+                if (!raw) return false;
+                if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) return raw === targetDayKey;
+                const parsed = new Date(raw);
+                return !Number.isNaN(parsed.getTime()) && getBerlinDayKey(parsed) === targetDayKey;
+              });
+            }
+            const formatEventTime = (ev: CalendarEvent) => {
+              const raw = ev.start?.dateTime || ev.start?.date || '';
+              if (!raw) return 'Demnächst';
+              if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) {
+                return `${new Date(`${raw}T12:00:00Z`).toLocaleDateString('de-DE', { weekday: 'short', day: '2-digit', month: '2-digit' })} (ganztägig)`;
+              }
+              return new Date(raw).toLocaleString('de-DE', {
+                timeZone: 'Europe/Berlin',
+                weekday: 'short',
+                day: '2-digit',
+                month: '2-digit',
+                hour: '2-digit',
+                minute: '2-digit',
+              });
+            };
+            const listPreview = filtered
+              .slice(0, 6)
+              .map((ev) => `• ${ev.summary || 'Termin'} (${formatEventTime(ev)})`)
+              .join('\n');
             const msg = !token
-              ? 'Bitte verbinde im Menü oben links kurz dein Google-Konto, damit ich deinen Kalender abrufen kann.'
-              : nextEv
-                ? `Dein nächster Termin ist "${nextEv.summary}"${nextEv.start?.dateTime ? ` am ${new Date(nextEv.start.dateTime).toLocaleString('de-DE', { timeZone: 'Europe/Berlin', weekday: 'short', hour: '2-digit', minute: '2-digit' })}` : ''}. Insgesamt sind ${eventsToUse.length} Termine geladen.`
-                : 'Es stehen aktuell keine bevorstehenden Termine im Kalender.';
+              ? 'Bitte verbinde dein Google-Konto, damit ich deinen Google Kalender live abrufen kann.'
+              : filtered.length > 0
+                ? `${wantsTomorrow || wantsDayAfter || wantsToday ? `Für ${dayLabel}` : 'In deinem Google Kalender'} stehen ${filtered.length} ${filtered.length === 1 ? 'Termin' : 'Termine'}:\n\n${listPreview}`
+                : `${wantsTomorrow || wantsDayAfter || wantsToday ? `Für ${dayLabel}` : 'Aktuell'} stehen keine Termine in deinem Google Kalender.`;
+            const speechMsg = !token
+              ? 'Bitte verbinde kurz dein Google-Konto, dann rufe ich deinen Kalender ab.'
+              : filtered.length > 0
+                ? `${wantsTomorrow || wantsDayAfter || wantsToday ? `Für ${dayLabel}` : 'Im Kalender'} stehen ${filtered.length} ${filtered.length === 1 ? 'Termin' : 'Termine'}: ${filtered
+                    .slice(0, 3)
+                    .map((ev) => `${ev.summary} am ${formatEventTime(ev)}`)
+                    .join(', ')}.`
+                : `${wantsTomorrow || wantsDayAfter || wantsToday ? `Für ${dayLabel}` : 'Aktuell'} stehen keine Termine in deinem Google Kalender.`;
             appendMessagesToChat(targetChatId, [
               { id: createUniqueMessageId('msg'), sender: 'user', text: trimmedText, timestamp: new Date().toISOString() },
               {
@@ -1964,11 +2762,11 @@ export default function App() {
                 text: msg,
                 timestamp: new Date().toISOString(),
                 actions: !token
-                  ? [{ type: 'connect_google', title: 'Google-Konto verbinden' }]
+                  ? [{ type: 'connect_google', title: 'Mit Google Kalender verbinden' }]
                   : undefined,
               },
             ]);
-            voiceApiRef.current.speakText(msg);
+            voiceApiRef.current.speakText(speechMsg);
             return;
           }
 
@@ -2006,7 +2804,17 @@ export default function App() {
             return;
           }
 
-        // Direct fast-path for Website creation & iterative updates (covers size/scale & STT variants)
+        // Direct fast-path for Website creation & iterative updates (must NOT hijack opening/visiting external websites)
+        const hasWebsiteOpenIntent =
+          /\b(?:öffne|geh(?:e)?\s+auf|besuche|ruf(?:e)?\s+auf|direkt\s+öffnen|websiten?\s+(?:direkt\s+)?öffnen)\b/i.test(
+            cleanLower
+          ) &&
+          !/\b(?:erstelle?|erzeuge?|bau(?:e|en)?|programmier(?:e|en)?|designe?|entwirf|entwerfe|generier(?:e|en)?|gestalt(?:e|en)?|kreier(?:e|en)?)\b/i.test(
+            cleanLower
+          );
+        const hasExternalDomainToken = /\b[a-z0-9.-]+\.(?:de|com|org|net|io|tv|app|ch|at|ai|gg|eu)\b/i.test(
+          cleanLower
+        );
         const hasWebsiteNoun =
           /\b(?:webseiten?|websites?|web\s*-?\s*seiten?|web\s*-?\s*sites?|webseit\w*|internet\s*-?\s*seiten?|internetauftritt\w*|internetpräsenz|homepages?|home\s+pages?|landing\s*-?\s*pages?|landeseiten?|web\s*-?\s*apps?|webapps?|portfolios?|online\s*-?\s*shops?|onlineshops?|shops?|dashboards?|saas|spiel|minigame|rechner|blog|konfigurator)\b/i.test(
             cleanLower
@@ -2018,10 +2826,12 @@ export default function App() {
             cleanLower
           );
         const hasCreateVerb =
-          /\b(?:erstelle|erstell|erstellen|erzeuge|erzeug|bau|baue|bauen|mach|mache|machen|generiere|generier|generieren|programmiere|programmier|programmieren|designe|entwirf|entwerfe|schreib|schreibe|entwickle|entwickel|entwickeln|kreiere|kreier|gestalte|gestalten|brauche|braucht|brauchen|möchte|will|hätte|soll|muss|kannst\s+du|zeig|öffne|starte|leg|gib\s+mir)\b/i.test(
+          /\b(?:erstelle|erstell|erstellen|erzeuge|erzeug|bau|baue|bauen|mach|mache|machen|generiere|generier|generieren|programmiere|programmier|programmieren|designe|entwirf|entwerfe|schreib|schreibe|entwickle|entwickel|entwickeln|kreiere|kreier|gestalte|gestalten|brauche|braucht|brauchen|möchte|will|hätte)\b/i.test(
             cleanLower
           );
         const isDirectWebsiteUpdate =
+          !hasWebsiteOpenIntent &&
+          !hasExternalDomainToken &&
           Boolean(activeWebsiteRef.current) &&
           (hasWebsiteSizeOrScale ||
             (/(?:ändere|änder|ergänze|füge.*hinzu|verbessere|überarbeite|optimier|behebe|mach|soll|braucht|brauchen|tausch|aktualisier|anpassen|passe.*an|erweiter|vergrößer|vergrösser)/i.test(
@@ -2032,6 +2842,8 @@ export default function App() {
               )));
         const isDirectWebsiteCreate =
           !isDirectWebsiteUpdate &&
+          !hasWebsiteOpenIntent &&
+          !hasExternalDomainToken &&
           ((hasWebsiteNoun && (hasCreateVerb || hasWebsiteSizeOrScale)) ||
             /^(?:eine?\s+)?(?:websites?|webseiten?|web\s*-?\s*seiten?|web\s*-?\s*sites?|homepage|landing\s*-?\s*page)\b/i.test(
               cleanLower
@@ -2212,59 +3024,477 @@ export default function App() {
           return;
         }
         if (
-          lowerClean === 'iron man' ||
-          lowerClean === 'zeige iron man' ||
-          lowerClean === 'zeig iron man' ||
-          lowerClean === 'iron man hologramm' ||
-          lowerClean === 'mark 85' ||
-          lowerClean === 'zeige mark 85' ||
-          lowerClean === 'zeig mark 85'
+          /\b(?:gib|bring|hol|mach|zeig|stell(?:e)?|stehl(?:e)?)\b.*\b(?:alle\s+(?:sachen|dinge|waffen|hologramme)|alles)\b.*\b(?:wieder\s*her(?:stellen)?|wieder|zurück)\b|\b(?:alle\s+(?:sachen|dinge|waffen|hologramme)|alles)\s+(?:wieder\s*her(?:stellen)?|wieder|zurück)\b|\b(?:alle\s+sachen\s+)?wiederherstellen\b/i.test(
+            lowerClean
+          )
         ) {
-          setActiveTab('core');
-          setHologramMode('ironman');
-          voiceApiRef.current.speakText('Mark-85-Hologramm aktiviert.');
+          restoreAllHologramItems();
+          voiceApiRef.current.speakText('Alle Sachen sind wiederhergestellt.');
           return;
         }
         if (
-          lowerClean === 'iron man hand' ||
-          lowerClean === 'mark 85 hand' ||
-          lowerClean === 'zeige die hand' ||
-          lowerClean === 'zeig die hand' ||
-          lowerClean === 'zeige hand' ||
-          lowerClean === 'repulsor hand'
+          /\b(?:lösch(?:e)?|entfern(?:e)?|mach.*weg|nimm.*weg)\b.*\b(?:pistole?|sniper|scharfschütze|bombe|sturmgewehr|gewehr|granate|arc\s*-?\s*reactor|reaktor|repulsor|hand|flugstiefel|schuhe|mark\s*85|anzug|waffe)\b|\b(?:pistole?|sniper|scharfschütze|bombe|sturmgewehr|gewehr|granate|arc\s*-?\s*reactor|reaktor)\s+(?:weg|löschen|entfernen)\b/i.test(
+            lowerClean
+          ) &&
+          !/\balle\s+(?:hand\s*-?\s*)?waffen\b/i.test(lowerClean)
         ) {
-          setActiveTab('core');
-          setHologramMode('hand');
-          voiceApiRef.current.speakText('Mark-85-Hand-Hologramm aktiviert.');
+          const removed = removeHologramItemByMode(lowerClean);
+          if (removed) {
+            voiceApiRef.current.speakText(`${HOLOGRAM_LABELS[removed]} wurde entfernt.`);
+          } else {
+            voiceApiRef.current.speakText('Dieses Hologramm ist aktuell nicht aktiv.');
+          }
           return;
         }
         if (
-          lowerClean === 'iron man schuhe' ||
-          lowerClean === 'mark 85 schuhe' ||
-          lowerClean === 'zeige die schuhe' ||
-          lowerClean === 'zeig die schuhe' ||
-          lowerClean === 'zeige schuhe' ||
-          lowerClean === 'zeig schuhe' ||
-          lowerClean === 'flugstiefel'
+          /\b(?:vollbild|fullscreen)\b.*\b(?:an|ein|aktivieren|starten|modus)?\b|\bvollbild\s+(?:beenden|aus)\b/i.test(
+            lowerClean
+          )
         ) {
-          setActiveTab('core');
-          setHologramMode('boots');
-          voiceApiRef.current.speakText('Mark-85-Schuhe aktiviert.');
+          const wantExit = /\b(?:beenden|aus|verlassen)\b/i.test(lowerClean);
+          const ccRes = await runComputerControlAction({
+            action: 'fullscreen',
+            state: wantExit ? 'exit' : 'enter',
+          });
+          voiceApiRef.current.speakText(ccRes.message);
           return;
         }
         if (
-          lowerClean === 'arc reactor' ||
-          lowerClean === 'zeige arc reactor' ||
-          lowerClean === 'zeig arc reactor' ||
-          lowerClean === 'reaktor' ||
-          lowerClean === 'zeige reaktor'
+          /\b(?:mach|erstell|speicher|nimm)\b.*\b(?:screenshot|bildschirmfoto)\b/i.test(lowerClean) &&
+          !/\b(?:handy|smartphone|android)\b/i.test(lowerClean)
         ) {
-          setActiveTab('core');
-          setHologramMode('reactor');
-          voiceApiRef.current.speakText('Arc-Reactor-Hologramm aktiviert.');
+          const ccRes = await runComputerControlAction({ action: 'screenshot' });
+          voiceApiRef.current.speakText(ccRes.message);
           return;
         }
         if (
+          /\b(?:immer\s+alles\s+sehen|alles\s+sehen|volle\s+sicht|kamera\s+und\s+bildschirm)\b/i.test(
+            lowerClean
+          )
+        ) {
+          setIsCameraAutoInit(false);
+          setIsCameraEnabled(true);
+          liveVoiceCameraSyncRef.current(true);
+          if (!isScreenSharedRef.current) {
+            void startScreenShare();
+          }
+          playJarvisActionComplete();
+          voiceApiRef.current.speakText(
+            'Voll-Sicht aktiviert. Kamera ist an und ich übernehme deinen Bildschirm.'
+          );
+          return;
+        }
+        if (
+          /\b(?:pc[-\s]?(?:brücke|bridge)|mach(?:e)?\s+(?:die\s+)?pc[-\s]?(?:brücke|bridge)\s+(?:rein|an|auf|wieder\s+rein)|computer\s+verbinden|pc\s+steuerung\s+einrichten)\b/i.test(
+            lowerClean
+          ) &&
+          !/\b(?:schreib|tipp|öffne\s+polizei|suche|klick)\b/i.test(lowerClean)
+        ) {
+          setIsPcBridgeOpen(true);
+          voiceApiRef.current.speakText('Ich öffne die PC-Brücke zur vollständigen Steuerung deines Computers.');
+          return;
+        }
+        if (
+          /\b(?:ganzen?\s+(?:computer|pc)|kompletten?\s+(?:computer|pc)|meinen?\s+(?:computer|pc)\s+steuern|(?:mauspad|mousepad|touchpad|trackpad)(?:\s*-?\s*zeiger)?\s+steuern)\b/i.test(
+            lowerClean
+          ) &&
+          !/\b(?:links|rechts|oben|hoch|unten|runter|mitte|zentrum|klick|öffne|starte|geh\s+auf|programm|website|schreib)\b/i.test(
+            lowerClean
+          )
+        ) {
+          const st = await checkLocalBridgeStatus(550);
+          setIsPcBridgeConnected(st.connected);
+          await runComputerControlAction({
+            action: 'mouse_move',
+            xPercent: 54,
+            yPercent: 48,
+            smooth: true,
+          });
+          if (st.connected) {
+            voiceApiRef.current.speakText(
+              'Vollständige PC- und Mauspad-Steuerung ist verbunden. Sag mir einfach, wohin der Zeiger soll, welche Website ich öffnen soll oder auf welches Programm ich gehen soll.'
+            );
+          } else {
+            setComputerControlNotice({
+              message:
+                'Für deinen echten Mauspad-Zeiger über den ganzen Bildschirm und jedes Desktop-Programm starte kurz die 1-Klick PC-Steuerung.',
+              needsBridgeSetup: true,
+            });
+            voiceApiRef.current.speakText(
+              'Zeiger, Websites und Schreiben steuere ich sofort hier. Für dein echtes Mauspad über den ganzen Computer und beliebige Programme klicke oben auf „PC-Steuerung“.'
+            );
+          }
+          return;
+        }
+        if (
+          /\b(?:doppelklick|rechtsklick|linksklick|mausklick|klick(?:e|en)?\s+(?:links|rechts|mit\s+der\s+maus|auf\s+.+)|(?:drück|klick)\s+(?:auf\s+)?die\s+maus)\b/i.test(
+            lowerClean
+          )
+        ) {
+          const isRight = /\brechts/i.test(lowerClean);
+          const isDouble = /\bdoppel/i.test(lowerClean);
+          const clickTargetMatch = trimmedText.match(/\bklick(?:e|en)?\s+auf\s+["„]?([^"“]+?)["“]?\s*$/i);
+          const targetLabel =
+            clickTargetMatch?.[1] && !/^(?:die\s+maus|links|rechts)$/i.test(clickTargetMatch[1].trim())
+              ? clickTargetMatch[1].trim()
+              : undefined;
+          const ccRes = await runComputerControlAction({
+            action: 'mouse_click',
+            button: isRight ? 'right' : 'left',
+            doubleClick: isDouble,
+            ...(targetLabel ? { target: targetLabel } : {}),
+          });
+          voiceApiRef.current.speakText(ccRes.message);
+          return;
+        }
+        if (
+          /\b(?:maus|mauspad|mousepad|touchpad|trackpad|maus-?pad|mause?\s*-?\s*zeiger|mauszeiger|cursor|zeiger)\b/i.test(
+            lowerClean
+          ) &&
+          /\b(?:links|rechts|oben|hoch|unten|runter|mitte|zentrum|taskleiste|ecke|beweg|führ|zieh|schieb|geh|fahr|steuer|position|weiter|x|y|\d+)\b/i.test(
+            lowerClean
+          )
+        ) {
+          const coordMatch = lowerClean.match(/(\d{2,4})\s*[,;/x\s]+\s*(\d{2,4})/);
+          const isCenter = /\b(?:mitte|zentrum)\b/i.test(lowerClean);
+          const isTaskbar = /\btaskleiste\b/i.test(lowerClean);
+          const hasOben = /\b(?:oben|hoch)\b/i.test(lowerClean);
+          const hasUnten = /\b(?:unten|runter)\b/i.test(lowerClean);
+          const hasLinks = /\blinks\b/i.test(lowerClean);
+          const hasRechts = /\brechts\b/i.test(lowerClean);
+          const dist = /\b(?:weit|viel|ganz|stark)\b/i.test(lowerClean)
+            ? 420
+            : /\b(?:bisschen|etwas|leicht|kurz|klein)\b/i.test(lowerClean)
+              ? 110
+              : 220;
+
+          let mousePayload: ComputerControlPayload = { action: 'mouse_move', smooth: true, distance: dist };
+          if (coordMatch) {
+            mousePayload = {
+              action: 'mouse_move',
+              x: Number(coordMatch[1]),
+              y: Number(coordMatch[2]),
+              smooth: true,
+            };
+          } else if (isTaskbar) {
+            mousePayload = { action: 'mouse_move', xPercent: 50, yPercent: 97, target: 'taskleiste', smooth: true };
+          } else if (isCenter) {
+            mousePayload = { action: 'mouse_move', xPercent: 50, yPercent: 50, target: 'mitte', smooth: true };
+          } else if ((hasOben || hasUnten) && (hasLinks || hasRechts)) {
+            mousePayload = {
+              action: 'mouse_move',
+              xPercent: hasLinks ? 12 : 88,
+              yPercent: hasOben ? 12 : 88,
+              target: `${hasOben ? 'oben' : 'unten'} ${hasLinks ? 'links' : 'rechts'}`,
+              smooth: true,
+            };
+          } else if (hasLinks) {
+            mousePayload.direction = 'left';
+          } else if (hasRechts) {
+            mousePayload.direction = 'right';
+          } else if (hasOben) {
+            mousePayload.direction = 'up';
+          } else if (hasUnten) {
+            mousePayload.direction = 'down';
+          } else {
+            mousePayload.direction = 'right';
+          }
+
+          const ccRes = await runComputerControlAction(mousePayload);
+          if (
+            !ccRes.viaBridge &&
+            !isLocalBridgeKnownConnected() &&
+            /\b(?:mauspad|mousepad|touchpad|trackpad)\b/i.test(lowerClean)
+          ) {
+            setComputerControlNotice({
+              message:
+                'Zeiger im Fenster bewegt. Für dein echtes Windows-/Mac-Mauspad über den ganzen Bildschirm starte kurz die 1-Klick PC-Steuerung.',
+              needsBridgeSetup: true,
+            });
+          }
+          voiceApiRef.current.speakText(ccRes.message);
+          return;
+        }
+        if (
+          /\b(?:neuer\s+tab|neuen\s+tab|tab\s+öffnen|öffne\s+(?:einen\s+)?(?:neuen\s+)?tab)\b/i.test(
+            lowerClean
+          )
+        ) {
+          const tabMatch = trimmedText.match(
+            /(?:tab\s+(?:mit|für|zu|auf)|öffne\s+(?:einen\s+)?(?:neuen\s+)?tab\s+(?:mit|für|zu)?)\s+(.+)$/i
+          );
+          const target = (tabMatch?.[1] || '').trim();
+          const ccRes = await runComputerControlAction({
+            action: 'open_tab',
+            target: target || 'Google',
+            url: /^[a-z0-9.-]+\.[a-z]{2,}/i.test(target) ? `https://${target.replace(/^https?:\/\//i, '')}` : undefined,
+          });
+          voiceApiRef.current.speakText(ccRes.message);
+          return;
+        }
+        {
+          const inAppTypeMatch =
+            trimmedText.match(
+              /^(?:jarvis\s*,?\s*)?(?:bitte\s+)?(?:schreib(?:e|en)?|tipp(?:e|en)?|trag(?:e|en)?|gib)\s+(?:direkt\s+|mal\s+)?(?:in|bei|auf)\s+(?:das\s+|den\s+|die\s+)?([a-z0-9äöüß._-]+(?:\s+[a-z0-9äöüß._-]+)?)\s*[:,-]?\s+["„]?(.+?)["“]?(?:\s+(?:ein|hin|rein))?\s*$/i
+            ) ||
+            trimmedText.match(
+              /^(?:jarvis\s*,?\s*)?(?:bitte\s+)?(?:schreib(?:e|en)?|tipp(?:e|en)?|trag(?:e|en)?|gib)\s+["„](.+?)["“]\s+(?:direkt\s+)?(?:in|bei|auf)\s+(?:das\s+|den\s+|die\s+)?([a-z0-9äöüß._-]+(?:\s+[a-z0-9äöüß._-]+)?)\s*(?:ein|hin|rein)?\s*$/i
+            );
+          if (inAppTypeMatch) {
+            const quotedFirst = Boolean(trimmedText.match(/^(?:jarvis\s*,?\s*)?(?:bitte\s+)?(?:schreib(?:e|en)?|tipp(?:e|en)?|trag(?:e|en)?|gib)\s+["„]/i));
+            const targetApp = (quotedFirst ? inAppTypeMatch[2] : inAppTypeMatch[1]).trim();
+            const candidateText = (quotedFirst ? inAppTypeMatch[1] : inAppTypeMatch[2]).trim();
+            const isBlockedAppDomain = /\b(?:google\s*kalender|kalender|termine?|aufgaben?|e-?mail|postfach|bauplan)\b/i.test(
+              targetApp
+            );
+            const isCreativeCompose =
+              /^(?:einen?\s+(?:kurzen?\s+|langen?\s+)?(?:brief|text|aufsatz|essay|bericht|geschichte|gedicht|artikel|antrag|bewerbung|zusammenfassung|nachricht)|mir\s+einen?|etwas\s+über|was\s+über)/i.test(
+                candidateText
+              );
+            if (candidateText && !isCreativeCompose && !isBlockedAppDomain) {
+              const ccRes = await runComputerControlAction({
+                action: 'type_text',
+                targetApp,
+                text: candidateText,
+                submit: /\b(?:und\s+drück\s+enter|mit\s+enter|absenden|abschicken)\b/i.test(lowerClean),
+              });
+              voiceApiRef.current.speakText(ccRes.message);
+              return;
+            }
+          }
+        }
+        if (
+          !/\b(?:termin|e-?mail|aufgabe|notiz|website|webseite|bauplan|kalender)\b/i.test(lowerClean) &&
+          /\b(?:gib\s+.+\s+ein|tipp(?:e|en)?\s+.+|schreib(?:e|en)?\s+(?:hier\s+)?.+\s+(?:ein|hin|rein|überall|auf\s+dem\s+computer|auf\s+den\s+bildschirm|am\s+pc))\b/i.test(
+            trimmedText
+          )
+        ) {
+          const typeMatch =
+            trimmedText.match(/\bgib\s+["„]?(.+?)["“]?\s+ein(?:\s+und\s+drück\s+enter)?\s*$/i) ||
+            trimmedText.match(
+              /\b(?:tipp(?:e)?|schreib(?:e)?)\s+(?:hier\s+)?["„]?(.+?)["“]?(?:\s+(?:ein|hin|rein|überall|auf\s+dem\s+computer|auf\s+den\s+bildschirm|am\s+pc))+\s*$/i
+            ) ||
+            trimmedText.match(/\b(?:tipp(?:e)?|schreib(?:e)?)\s+["„]?(.+?)["“]?\s*$/i);
+          const textToType = (typeMatch?.[1] || '').trim();
+          const isCreativeCompose =
+            /^(?:einen?\s+(?:kurzen?\s+|langen?\s+)?(?:brief|text|aufsatz|essay|bericht|geschichte|gedicht|artikel|antrag|bewerbung|zusammenfassung|nachricht)|etwas\s+über)/i.test(
+              textToType
+            );
+          if (textToType && !isCreativeCompose) {
+            const ccRes = await runComputerControlAction({
+              action: 'type_text',
+              text: textToType,
+              submit: /\b(?:und\s+drück\s+enter|mit\s+enter|absenden|abschicken)\b/i.test(lowerClean),
+            });
+            voiceApiRef.current.speakText(ccRes.message);
+            return;
+          }
+        }
+        if (
+          /\bdrück(?:e|en)?\s+(enter|tab|escape|esc|leertaste|backspace|strg\s*\+\s*[a-z]|ctrl\s*\+\s*[a-z]|alt\s*\+\s*tab)\b/i.test(
+            lowerClean
+          )
+        ) {
+          const keyMatch = lowerClean.match(
+            /\bdrück(?:e|en)?\s+(enter|tab|escape|esc|leertaste|backspace|strg\s*\+\s*[a-z]|ctrl\s*\+\s*[a-z]|alt\s*\+\s*tab)\b/i
+          );
+          if (keyMatch?.[1]) {
+            const ccRes = await runComputerControlAction({
+              action: 'press_key',
+              key: keyMatch[1].replace(/\s+/g, ''),
+            });
+            voiceApiRef.current.speakText(ccRes.message);
+            return;
+          }
+        }
+        if (
+          /\b(?:mach\s+(?:den\s+computer\s+|ton\s+)?(?:lauter|leiser)|computer\s+(?:lauter|leiser)|ton\s+aus|stumm\s+schalten)\b/i.test(
+            lowerClean
+          )
+        ) {
+          const volumeAction = /\blauter\b/i.test(lowerClean)
+            ? 'up'
+            : /\bleiser\b/i.test(lowerClean)
+              ? 'down'
+              : 'mute';
+          const ccRes = await runComputerControlAction({ action: 'volume', volumeAction });
+          voiceApiRef.current.speakText(ccRes.message);
+          return;
+        }
+        if (
+          !/\b(?:handy|android|smartphone|website\s+bauen|webseite\s+erstellen|bauplan|handwaffen|waffen|iron\s*-?\s*man|chat|aufgaben?|kalender|e-?mails?|postfach|musik|lern|erinnerungen?|zentrale|website\s*studio)\b/i.test(
+            lowerClean
+          )
+        ) {
+          const directLaunchMatch =
+            trimmedText.match(
+              /^(?:jarvis\s*,?\s*)?(?:bitte\s+)?(?:öffne|starte|besuche|geh(?:e)?\s+(?:mal\s+)?(?:auf|in|zu)|wechsel(?:e)?\s+(?:mal\s+)?(?:auf|zu)|ruf(?:e)?\s+(?:mal\s+)?(?:auf)?|mach\s+(?:mal\s+)?auf)\s+(.+?)\s*$/i
+            ) ||
+            trimmedText.match(
+              /^(?:jarvis\s*,?\s*)?(?:bitte\s+)?mach\s+(?:mal\s+)?(.+?)\s+auf\s*$/i
+            ) ||
+            trimmedText.match(
+              /^(?:jarvis\s*,?\s*)?(?:bitte\s+)?(?:geh(?:e)?\s+)?auf\s+(.+?)\s+gehen\s*$/i
+            );
+          if (directLaunchMatch?.[1]) {
+            const rawExtracted = directLaunchMatch[1]
+              .replace(/\b(?:auf\s+(?:meinem\s+)?(?:computer|pc)|im\s+browser|für\s+mich|einfach|direkt|sofort|mal|bitte)\b/gi, ' ')
+              .replace(/^(?:die\s+(?:website|webseite|internetseite|seite|app)|das\s+programm|der\s+browser|ein\s+programm\s+(?:wie|namens)|irgendein\s+programm\s+(?:wie|namens)|(?:website|webseite|internetseite|seite|programm|app))\s+/i, '')
+              .replace(/\s+punkt\s+(de|com|org|net|io|tv|app|ch|at|ai|gg|eu)\b/gi, '.$1')
+              .replace(/\s+/g, ' ')
+              .trim();
+            const looksLikeUrl = /^(?:https?:\/\/)?[a-z0-9.-]+\.[a-z]{2,}(?:\/\S*)?$/i.test(rawExtracted);
+            const resolvedTarget = resolveAppLaunchTarget(rawExtracted);
+            const isExplicitProgramWord = /\b(?:programm|app)\b/i.test(lowerClean);
+            if (
+              rawExtracted &&
+              rawExtracted.split(/\s+/).length <= 4 &&
+              !/\b(?:einstellungen|settings|briefing|kamera|bildschirm|maus|zeiger|klo|haus|bett|arbeit|urlaub|party|nummer|suche)\b/i.test(
+                rawExtracted
+              ) &&
+              (looksLikeUrl || resolvedTarget.matchedKnown || isExplicitProgramWord)
+            ) {
+              const openAsWebTab = looksLikeUrl || (!resolvedTarget.desktopOnly && resolvedTarget.matchedKnown);
+              const ccRes = await runComputerControlAction({
+                action: openAsWebTab ? 'open_tab' : 'launch_app',
+                appName: rawExtracted,
+                target: rawExtracted,
+                url: looksLikeUrl
+                  ? /^https?:\/\//i.test(rawExtracted)
+                    ? rawExtracted
+                    : `https://${rawExtracted}`
+                  : openAsWebTab
+                    ? resolvedTarget.url
+                    : undefined,
+              });
+              voiceApiRef.current.speakText(ccRes.message);
+              return;
+            }
+          }
+        }
+        if (
+          /\b(?:gib\s+mir|zeig\s+mir|schalt(?:e)?(?:\s+frei)?|öffne|hol)\b.*\b(?:alle\s+)?(?:hand\s*-?\s*waffen|waffen(?:\s*-?\s*arsenal)?)\b|\balle\s+hand\s*-?\s*waffen\b|\bbomben\b.*\bpistolen\b.*\bsniper/i.test(
+            lowerClean
+          )
+        ) {
+          const weaponSingles: HologramMode[] = WEAPONS_WORKBENCH_SEQUENCE.filter((m) => m !== 'weapons');
+          const nextHidden = hiddenHologramItemsRef.current.filter((m) => !weaponSingles.includes(m));
+          hiddenHologramItemsRef.current = nextHidden;
+          setHiddenHologramItems(nextHidden);
+          setWeaponsUnlocked(true);
+          weaponsUnlockedRef.current = true;
+          everUnlockedArsenalRef.current.weapons = true;
+          dismissedArsenalRef.current.weapons = false;
+          dismissedArsenalRef.current.lastWeaponMode = 'weapons';
+          setActiveTab('core');
+          setHologramMode('weapons');
+          if (!isCameraEnabledRef.current) {
+            setIsCameraAutoInit(true);
+            setIsCameraEnabled(true);
+          }
+          playJarvisActionComplete();
+          voiceApiRef.current.speakText(
+            'Handwaffen-Arsenal aktiviert. Öffne deine Hand zum Greifen und wische zur Seite, um alles wegzuschicken.'
+          );
+          return;
+        }
+        if (
+          /\b(?:alle\s+)?(?:waffen|hand\s*-?\s*waffen)\b.*\b(?:weg|wegwischen|ausblenden|schließen|schliessen)\b|\balles\s+wegwischen\b/i.test(
+            lowerClean
+          )
+        ) {
+          dismissedArsenalRef.current.weapons = true;
+          setWeaponsUnlocked(false);
+          weaponsUnlockedRef.current = false;
+          setActiveTab('core');
+          setHologramMode(ironManUnlockedRef.current ? 'arsenal' : 'sphere');
+          playJarvisActionComplete();
+          voiceApiRef.current.speakText('Handwaffen wurden weggewischt.');
+          return;
+        }
+        if (weaponsUnlockedRef.current) {
+          if (lowerClean === 'pistole' || lowerClean === 'zeige pistole' || lowerClean === 'zeig pistole') {
+            setActiveTab('core');
+            setHologramMode('weapon_pistol');
+            dismissedArsenalRef.current.lastWeaponMode = 'weapon_pistol';
+            voiceApiRef.current.speakText('Taktische Pistole aktiviert.');
+            return;
+          }
+          if (
+            lowerClean === 'sniper' ||
+            lowerClean === 'scharfschütze' ||
+            lowerClean === 'zeige sniper' ||
+            lowerClean === 'zeig sniper'
+          ) {
+            setActiveTab('core');
+            setHologramMode('weapon_sniper');
+            dismissedArsenalRef.current.lastWeaponMode = 'weapon_sniper';
+            voiceApiRef.current.speakText('Scharfschützengewehr aktiviert.');
+            return;
+          }
+          if (lowerClean === 'bombe' || lowerClean === 'zeige bombe' || lowerClean === 'zeig bombe') {
+            setActiveTab('core');
+            setHologramMode('weapon_bomb');
+            dismissedArsenalRef.current.lastWeaponMode = 'weapon_bomb';
+            voiceApiRef.current.speakText('Taktische Bombe aktiviert.');
+            return;
+          }
+          if (
+            lowerClean === 'sturmgewehr' ||
+            lowerClean === 'gewehr' ||
+            lowerClean === 'zeige sturmgewehr'
+          ) {
+            setActiveTab('core');
+            setHologramMode('weapon_rifle');
+            dismissedArsenalRef.current.lastWeaponMode = 'weapon_rifle';
+            voiceApiRef.current.speakText('Sturmgewehr aktiviert.');
+            return;
+          }
+          if (lowerClean === 'granate' || lowerClean === 'zeige granate' || lowerClean === 'zeig granate') {
+            setActiveTab('core');
+            setHologramMode('weapon_grenade');
+            dismissedArsenalRef.current.lastWeaponMode = 'weapon_grenade';
+            voiceApiRef.current.speakText('Splittergranate aktiviert.');
+            return;
+          }
+          if (lowerClean === 'nächste waffe' || lowerClean === 'waffe wechseln') {
+            const available = WEAPONS_WORKBENCH_SEQUENCE.filter(
+              (m) => !hiddenHologramItemsRef.current.includes(m)
+            );
+            const pool = available.length > 0 ? available : WEAPONS_WORKBENCH_SEQUENCE;
+            const idx = pool.indexOf(hologramModeRef.current);
+            const safeIdx = idx >= 0 ? idx : 0;
+            const nextMode = pool[(safeIdx + 1) % pool.length];
+            setActiveTab('core');
+            setHologramMode(nextMode);
+            dismissedArsenalRef.current.lastWeaponMode = nextMode;
+            voiceApiRef.current.speakText('Nächste Waffe aktiviert.');
+            return;
+          }
+        }
+        if (
+          /\b(?:gib\s+mir|zeig\s+mir|schalte?|öffne)\b.*\balles\b.*\biron\s*-?\s*man\b|\balles\s+(?:was\s+du\s+)?f[üu]r\s+iron\s*-?\s*man(?:\s+hast)?\b/i.test(
+            lowerClean
+          )
+        ) {
+          const ironSingles: HologramMode[] = IRONMAN_WORKBENCH_SEQUENCE.filter((m) => m !== 'arsenal');
+          const nextHidden = hiddenHologramItemsRef.current.filter((m) => !ironSingles.includes(m));
+          hiddenHologramItemsRef.current = nextHidden;
+          setHiddenHologramItems(nextHidden);
+          setIronManUnlocked(true);
+          ironManUnlockedRef.current = true;
+          everUnlockedArsenalRef.current.ironMan = true;
+          dismissedArsenalRef.current.ironMan = false;
+          dismissedArsenalRef.current.lastIronManMode = 'arsenal';
+          setActiveTab('core');
+          setHologramMode('arsenal');
+          playJarvisActionComplete();
+          voiceApiRef.current.speakText('Stark Hologramm-Werkbank vollständig freigeschaltet.');
+          return;
+        }
+        if (
+          lowerClean === 'iron man ausblenden' ||
+          lowerClean === 'iron man schließen' ||
           lowerClean === 'zurück zur sphäre' ||
           lowerClean === 'zeige sphäre' ||
           lowerClean === 'zeig sphäre' ||
@@ -2273,27 +3503,111 @@ export default function App() {
         ) {
           setActiveTab('core');
           setHologramMode('sphere');
+          if (ironManUnlockedRef.current) {
+            dismissedArsenalRef.current.ironMan = true;
+          }
+          if (weaponsUnlockedRef.current) {
+            dismissedArsenalRef.current.weapons = true;
+          }
+          setIronManUnlocked(false);
+          ironManUnlockedRef.current = false;
+          setWeaponsUnlocked(false);
+          weaponsUnlockedRef.current = false;
           voiceApiRef.current.speakText('Sphäre aktiviert.');
           return;
         }
-        if (
-          lowerClean === 'nächstes hologramm' ||
-          lowerClean === 'hologramm wechseln' ||
-          lowerClean === 'nächste ansicht'
-        ) {
-          const idx = HOLOGRAM_SEQUENCE.indexOf(hologramModeRef.current);
-          const nextMode = HOLOGRAM_SEQUENCE[(idx + 1) % HOLOGRAM_SEQUENCE.length];
-          setActiveTab('core');
-          setHologramMode(nextMode);
-          const spokenMap: Record<HologramMode, string> = {
-            sphere: 'Sphäre',
-            ironman: 'Iron Man',
-            hand: 'Hand',
-            boots: 'Schuhe',
-            reactor: 'Arc Reactor',
-          };
-          voiceApiRef.current.speakText(`${spokenMap[nextMode]} aktiviert.`);
-          return;
+        if (ironManUnlockedRef.current) {
+          if (
+            lowerClean === 'alle hologramme' ||
+            lowerClean === 'werkbank' ||
+            lowerClean === 'stark werkbank'
+          ) {
+            setActiveTab('core');
+            setHologramMode('arsenal');
+            voiceApiRef.current.speakText('Stark Hologramm-Werkbank aktiv.');
+            return;
+          }
+          if (
+            lowerClean === 'iron man' ||
+            lowerClean === 'zeige iron man' ||
+            lowerClean === 'zeig iron man' ||
+            lowerClean === 'iron man hologramm' ||
+            lowerClean === 'mark 85' ||
+            lowerClean === 'zeige mark 85' ||
+            lowerClean === 'zeig mark 85'
+          ) {
+            setActiveTab('core');
+            setHologramMode('ironman');
+            voiceApiRef.current.speakText('Mark-85-Anzug aktiviert.');
+            return;
+          }
+          if (
+            lowerClean === 'iron man hand' ||
+            lowerClean === 'mark 85 hand' ||
+            lowerClean === 'zeige die hand' ||
+            lowerClean === 'zeig die hand' ||
+            lowerClean === 'zeige hand' ||
+            lowerClean === 'repulsor hand'
+          ) {
+            setActiveTab('core');
+            setHologramMode('hand');
+            voiceApiRef.current.speakText('Repulsor-Hand aktiviert.');
+            return;
+          }
+          if (
+            lowerClean === 'iron man schuhe' ||
+            lowerClean === 'mark 85 schuhe' ||
+            lowerClean === 'zeige die schuhe' ||
+            lowerClean === 'zeig die schuhe' ||
+            lowerClean === 'zeige schuhe' ||
+            lowerClean === 'zeig schuhe' ||
+            lowerClean === 'flugstiefel'
+          ) {
+            setActiveTab('core');
+            setHologramMode('boots');
+            voiceApiRef.current.speakText('Flugstiefel aktiviert.');
+            return;
+          }
+          if (
+            lowerClean === 'arc reactor' ||
+            lowerClean === 'zeige arc reactor' ||
+            lowerClean === 'zeig arc reactor' ||
+            lowerClean === 'reaktor' ||
+            lowerClean === 'zeige reaktor'
+          ) {
+            setActiveTab('core');
+            setHologramMode('reactor');
+            voiceApiRef.current.speakText('Arc Reactor aktiviert.');
+            return;
+          }
+          if (
+            lowerClean === 'nächstes hologramm' ||
+            lowerClean === 'hologramm wechseln' ||
+            lowerClean === 'nächste ansicht'
+          ) {
+            const idx = IRONMAN_WORKBENCH_SEQUENCE.indexOf(hologramModeRef.current);
+            const safeIdx = idx >= 0 ? idx : 0;
+            const nextMode =
+              IRONMAN_WORKBENCH_SEQUENCE[(safeIdx + 1) % IRONMAN_WORKBENCH_SEQUENCE.length];
+            setActiveTab('core');
+            setHologramMode(nextMode);
+            const spokenMap: Record<HologramMode, string> = {
+              sphere: 'Sphäre',
+              arsenal: 'Stark Werkbank',
+              ironman: 'Mark 85 Anzug',
+              hand: 'Repulsor-Hand',
+              boots: 'Flugstiefel',
+              reactor: 'Arc Reactor',
+              weapons: 'Alle Handwaffen',
+              weapon_pistol: 'Pistole',
+              weapon_sniper: 'Sniper',
+              weapon_bomb: 'Bombe',
+              weapon_rifle: 'Sturmgewehr',
+              weapon_grenade: 'Granate',
+            };
+            voiceApiRef.current.speakText(`${spokenMap[nextMode]} aktiviert.`);
+            return;
+          }
         }
         if (
           /^(?:starte?\s+)?(?:ein\s+)?(?:live-?\s*)?(?:sprachgespräch|voice\s+conversation|gesprächsmodus)(?:\s+(?:starten|öffnen|aktivieren))?$/i.test(
@@ -2489,9 +3803,13 @@ export default function App() {
         const containsCustomerInquiryCue = /\b(?:kunden-?anfrage|preis|kosten|verfügbarkeit|zusammenarbeit|entwurf|nicht\s+senden)\b/i.test(
           trimmedText
         );
+        const isReplyCommand =
+          /^(?:antworte|beantworte)\b.*(?:e-?mail|mail|nachricht|\ban\b|\bauf\b)/i.test(trimmedText) ||
+          /\bauf\s+(?:die\s+)?(?:letzte\s+)?(?:e-?mail|mail|nachricht)\b.*\b(?:antwort|reagier)/i.test(trimmedText);
         const isEmailOrTextCommand =
           !containsCustomerInquiryCue &&
           (Boolean(emailAddressMatch) ||
+            isReplyCommand ||
             /^(?:sende|schick|schicke|schreib|verfasse)\s+(?:eine?\s+)?(?:e-?mail|mail)\b/i.test(text.trim()) ||
             /(?:e-?mail|mail)\s+über\b/i.test(text.trim()) ||
             /^(?:e-?mail|mail)\s+an\s+/i.test(text.trim()) ||
@@ -2508,18 +3826,45 @@ export default function App() {
         }
 
         if (isEmailOrTextCommand) {
-          let recipient = '';
+          const isReplyIntent =
+            isReplyCommand ||
+            /\b(?:antworte|beantworte|antwort(?:en)?\s+auf|reagiere\s+auf)\b/i.test(trimmedText);
+          const matchedReplyEmail = isReplyIntent ? findMatchingEmailForReply(text, emails) : null;
+
+          let recipientHint = '';
           if (emailAddressMatch) {
-            recipient = emailAddressMatch[1].trim();
+            recipientHint = emailAddressMatch[1].trim();
           } else {
-            const recipientMatch = text.match(/\ban\s+([^\s,:]+)/i);
+            const recipientMatch = text.match(/\b(?:an|von)\s+([^\s,:]+)/i);
             if (recipientMatch) {
-              recipient = recipientMatch[1].trim();
+              recipientHint = recipientMatch[1].trim();
             }
           }
 
-          if (!recipient || !recipient.includes('@')) {
-            recipient = user?.email || '';
+          let resolvedRecipient =
+            resolveContactEmailByName(recipientHint, [...emails, ...sentEmails], user?.email) || '';
+          let replyInReplyTo: string | undefined;
+          let replyThreadId: string | undefined;
+          let replyContext:
+            | {
+                senderName: string;
+                originalSubject: string;
+                originalSnippet?: string;
+              }
+            | undefined;
+
+          if (matchedReplyEmail) {
+            const matchedAddrMatch = matchedReplyEmail.from.match(
+              /([a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+)/
+            );
+            resolvedRecipient = resolvedRecipient || (matchedAddrMatch ? matchedAddrMatch[1] : matchedReplyEmail.from);
+            replyInReplyTo = matchedReplyEmail.messageIdHeader || undefined;
+            replyThreadId = matchedReplyEmail.threadId;
+            replyContext = {
+              senderName: matchedReplyEmail.senderName,
+              originalSubject: matchedReplyEmail.subject,
+              originalSnippet: matchedReplyEmail.snippet || matchedReplyEmail.bodyText?.slice(0, 350),
+            };
           }
 
           let promptForAi = text;
@@ -2528,13 +3873,12 @@ export default function App() {
           }
 
           voiceApiRef.current.setIsThinking(true);
-          voiceApiRef.current.speakText(
-            recipient
-              ? `Ich verfasse den Text und versende die E-Mail an ${recipient}.`
-              : 'Ich verfasse einen E-Mail-Entwurf. Bitte prüfen Sie noch den Empfänger.'
-          );
 
-          let subject = '';
+          let subject = matchedReplyEmail
+            ? /^re:/i.test(matchedReplyEmail.subject.trim())
+              ? matchedReplyEmail.subject.trim()
+              : `Re: ${matchedReplyEmail.subject.trim()}`
+            : '';
           let body = '';
 
           try {
@@ -2543,96 +3887,113 @@ export default function App() {
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
                 prompt: promptForAi,
-                recipient,
+                recipient: resolvedRecipient || recipientHint,
+                senderName: user?.displayName || '',
+                formality: personalityRef.current.formality,
+                currentSubject: subject,
+                replyToContext: replyContext,
               }),
             });
             if (compRes.ok) {
               const compData = await compRes.json();
-              subject = compData.subject || 'Mitteilung via J.A.R.V.I.S.';
-              body = compData.body || 'Hier ist der gewünschte Text.';
+              subject = compData.subject || subject || 'Mitteilung';
+              body = compData.body || '';
             }
           } catch (e) {
             console.warn('AI compose error:', e);
           }
 
-          if (!subject) subject = 'Mitteilung via J.A.R.V.I.S.';
+          if (!subject) subject = 'Mitteilung';
           if (!body) body = promptForAi;
 
-          if (!recipient || !recipient.includes('@')) {
-            voiceApiRef.current.setIsThinking(false);
-            appendMessagesToChat(targetChatId, [
-              { id: createUniqueMessageId('msg'), sender: 'user', text, timestamp: new Date().toISOString() },
-              {
-                id: createUniqueMessageId('jarvis'),
-                sender: 'jarvis',
-                text: `Der Entwurf ist vorbereitet. Bitte geben Sie eine Empfänger-Adresse an.\n\nBetreff: ${subject}\n\n${body}`,
-                timestamp: new Date().toISOString(),
-                actions: [
-                  {
-                    type: 'compose_email',
-                    title: 'Empfänger wählen & senden',
-                    payload: { to: '', subject, body },
+          voiceApiRef.current.setIsThinking(false);
+          const hasAuthToken = Boolean(await getAccessToken().catch(() => null));
+
+          setConfirmationReq({
+            type: 'send_email',
+            title: matchedReplyEmail ? 'E-Mail-Antwort prüfen & absenden' : 'E-Mail prüfen & absenden',
+            description: resolvedRecipient
+              ? `Entwurf an ${resolvedRecipient} prüfen und zum Versand freigeben:`
+              : recipientHint
+                ? `Bitte die E-Mail-Adresse für "${recipientHint}" ergänzen und Versand bestätigen:`
+                : 'Bitte Empfänger angeben, Entwurf prüfen und Versand bestätigen:',
+            emailDraft: {
+              to: resolvedRecipient,
+              subject,
+              body,
+              inReplyTo: replyInReplyTo,
+              threadId: replyThreadId,
+              replyContext,
+            },
+            onConfirm: async (editedData) => {
+              const finalTo = (editedData?.to || resolvedRecipient).trim();
+              const finalSubject = editedData?.subject || subject;
+              const finalBody = editedData?.body || body;
+              const { sendEmail } = await import('./services/gmail');
+              await sendEmail({
+                to: finalTo,
+                cc: editedData?.cc,
+                bcc: editedData?.bcc,
+                from: getFromHeader(),
+                subject: finalSubject,
+                body: finalBody,
+                inReplyTo: replyInReplyTo,
+                threadId: replyThreadId,
+                attachments: editedData?.attachments,
+              });
+              refreshSentEmailsQuietly();
+              addActionLog('email_sent', `E-Mail an ${finalTo} versendet: "${finalSubject}"`);
+              setActionLogs(loadActionLogs());
+              playJarvisActionComplete();
+              const confirmMsg = `E-Mail an ${finalTo} ("${finalSubject}") wurde erfolgreich versendet.`;
+              voiceApiRef.current.speakText(confirmMsg);
+              appendMessagesToChat(targetChatId, [
+                {
+                  id: createUniqueMessageId('jarvis-email-sent'),
+                  sender: 'jarvis',
+                  text: confirmMsg,
+                  timestamp: new Date().toISOString(),
+                },
+              ]);
+            },
+          });
+
+          const spokenText = !hasAuthToken
+            ? 'Ich habe den E-Mail-Entwurf geöffnet. Du kannst dich dort direkt mit Google verbinden und absenden.'
+            : resolvedRecipient
+              ? `Ich habe den Entwurf an ${resolvedRecipient} zur Bestätigung geöffnet.`
+              : 'Ich habe den E-Mail-Entwurf geöffnet. Bitte wähle noch den Empfänger aus.';
+          voiceApiRef.current.speakText(spokenText);
+
+          appendMessagesToChat(targetChatId, [
+            { id: createUniqueMessageId('msg'), sender: 'user', text, timestamp: new Date().toISOString() },
+            {
+              id: createUniqueMessageId('jarvis'),
+              sender: 'jarvis',
+              text: `${spokenText}\n\nBetreff: ${subject}\n\n${body}`,
+              timestamp: new Date().toISOString(),
+              actions: [
+                ...(!hasAuthToken
+                  ? [{ type: 'connect_google', title: 'Mit Google Workspace verbinden' }]
+                  : []),
+                {
+                  type: 'compose_email',
+                  title: resolvedRecipient
+                    ? `Entwurf an ${resolvedRecipient} öffnen`
+                    : 'E-Mail-Entwurf öffnen',
+                  payload: {
+                    to: resolvedRecipient,
+                    subject,
+                    body,
+                    inReplyTo: replyInReplyTo,
+                    threadId: replyThreadId,
+                    replyContext,
                   },
-                ],
-              },
-            ]);
-            return;
-          }
-
-          try {
-            const { sendEmail } = await import('./services/gmail');
-            await sendEmail({ to: recipient, subject, body });
-            addActionLog('email_sent', `E-Mail autonom versendet an ${recipient}: "${subject}"`);
-            setActionLogs(loadActionLogs());
-            playJarvisActionComplete();
-            voiceApiRef.current.setIsThinking(false);
-            voiceApiRef.current.speakText(`E-Mail an ${recipient} versendet.`);
-
-            appendMessagesToChat(targetChatId, [
-              { id: createUniqueMessageId('msg'), sender: 'user', text, timestamp: new Date().toISOString() },
-              {
-                id: createUniqueMessageId('jarvis'),
-                sender: 'jarvis',
-                text: `E-Mail an ${recipient} versendet. Betreff: ${subject}.\n\n${body}`,
-                timestamp: new Date().toISOString(),
-              },
-            ]);
-            return;
-          } catch (sendErr: any) {
-            console.error('Direct email dispatch error:', sendErr);
-            voiceApiRef.current.setIsThinking(false);
-            const isAuthError =
-              sendErr?.message?.includes('Nicht authentifiziert') ||
-              sendErr?.message?.includes('401');
-
-            if (isAuthError) {
-              voiceApiRef.current.speakText(
-                'Ich habe den Text verfasst. Bitte verbinden Sie sich oben rechts mit Google Workspace, um den Versand freizugeben.'
-              );
-            } else {
-              voiceApiRef.current.speakText('Beim Senden der E-Mail ist ein Fehler aufgetreten.');
-            }
-
-            appendMessagesToChat(targetChatId, [
-              { id: createUniqueMessageId('msg'), sender: 'user', text, timestamp: new Date().toISOString() },
-              {
-                id: createUniqueMessageId('jarvis'),
-                sender: 'jarvis',
-                text: isAuthError
-                  ? `Der Text ist vorbereitet, kann jedoch erst nach Verbindung mit Google Workspace gesendet werden. Empfänger: ${recipient}, Betreff: ${subject}.\n\n${body}`
-                  : `Fehler beim Senden an ${recipient}: ${sendErr.message}. Betreff: ${subject}.\n\n${body}`,
-                timestamp: new Date().toISOString(),
-                actions: [
-                  {
-                    type: 'send_email',
-                    title: `Jetzt an ${recipient} absenden`,
-                    payload: { to: recipient, subject, body },
-                  },
-                ],
-              },
-            ]);
-            return;
-          }
+                },
+              ],
+            },
+          ]);
+          return;
         }
       }
 
@@ -2789,22 +4150,30 @@ export default function App() {
             text
           );
         const asksCameraExplicitly =
-          /(?:was\s+siehst\s+du|(?:in|vor|aus|auf|durch)\s+(?:der|die)\s+(?:kamera|kemera|webcam)|was\s+halte\s+ich|wie\s+seh(?:e)?\s+ich|siehst\s+du\s+mich)/i.test(
+          /(?:was\s+siehst\s+du|(?:in|vor|aus|auf|durch)\s+(?:der|die)\s+(?:kamera|kemera|webcam)|was\s+halte\s+ich|wie\s+seh(?:e)?\s+ich|siehst\s+du\s+mich|alles\s+sehen)/i.test(
             text
           );
         if (asksCameraExplicitly && !isCameraEnabledRef.current && !isSilentBackgroundTrigger) {
           setIsCameraAutoInit(false);
           setIsCameraEnabled(true);
+          liveVoiceCameraSyncRef.current(true);
         }
-        const wantsCameraFrame =
-          isCameraEnabledRef.current &&
-          !isSilentBackgroundTrigger &&
-          !isSelfContainedCommand &&
-          (hasVisualOrAmbiguousCue || wordCount <= 5);
+        // Always attach both camera & screen frames whenever active (or via background PC-Bridge when visual/PC context is useful)
+        const wantsCameraFrame = isCameraEnabledRef.current && !isSilentBackgroundTrigger;
         const capturedImageBase64 = wantsCameraFrame ? cameraCaptureRef.current?.() || undefined : undefined;
-        const wantsScreenFrame =
-          isScreenSharedRef.current && !isSilentBackgroundTrigger && !isSelfContainedCommand;
-        const capturedScreenBase64 = wantsScreenFrame ? captureScreenFrameJpegBase64() || undefined : undefined;
+        const wantsScreenFrame = isScreenSharedRef.current && !isSilentBackgroundTrigger;
+        let capturedScreenBase64 = wantsScreenFrame ? captureScreenFrameJpegBase64() || undefined : undefined;
+        if (
+          !capturedScreenBase64 &&
+          !isSilentBackgroundTrigger &&
+          isLocalBridgeKnownConnected() &&
+          (hasVisualOrAmbiguousCue ||
+            /\b(?:fenster|programm|app|desktop|word|chrome|excel|schach|chess|maus|klick|schreib|ordner|bildschirm|screen)\b/i.test(
+              text
+            ))
+        ) {
+          capturedScreenBase64 = (await captureScreenViaBridge(1280)) || undefined;
+        }
 
         const res = await fetch('/api/gemini/chat-stream', {
           method: 'POST',
@@ -2842,6 +4211,32 @@ export default function App() {
           const decoder = new TextDecoder();
           let buffer = '';
 
+          const processChatSseBlock = (eventBlock: string) => {
+            for (const line of eventBlock.split('\n')) {
+              if (!line.startsWith('data:')) continue;
+              const jsonStr = line.slice(5).trim();
+              if (!jsonStr) continue;
+              try {
+                const evt = JSON.parse(jsonStr);
+                if (evt.type === 'delta' && typeof evt.text === 'string') {
+                  streamedSoFar += evt.text;
+                  if (
+                    !isSilentBackgroundTrigger &&
+                    streamedSoFar.trim() &&
+                    !/^\[SILENCE/i.test(streamedSoFar.trim())
+                  ) {
+                    voiceApiRef.current.setIsThinking(false);
+                    upsertStreamingBubble(streamedSoFar, undefined, false);
+                  }
+                } else if (evt.type === 'done' || evt.type === 'error') {
+                  data = evt;
+                }
+              } catch {
+                // Ignore malformed SSE chunk
+              }
+            }
+          };
+
           while (true) {
             const { value, done } = await reader.read();
             if (done) break;
@@ -2850,30 +4245,12 @@ export default function App() {
             while ((sepIdx = buffer.indexOf('\n\n')) !== -1) {
               const eventBlock = buffer.slice(0, sepIdx);
               buffer = buffer.slice(sepIdx + 2);
-              for (const line of eventBlock.split('\n')) {
-                if (!line.startsWith('data:')) continue;
-                const jsonStr = line.slice(5).trim();
-                if (!jsonStr) continue;
-                try {
-                  const evt = JSON.parse(jsonStr);
-                  if (evt.type === 'delta' && typeof evt.text === 'string') {
-                    streamedSoFar += evt.text;
-                    if (
-                      !isSilentBackgroundTrigger &&
-                      streamedSoFar.trim() &&
-                      !/^\[SILENCE/i.test(streamedSoFar.trim())
-                    ) {
-                      voiceApiRef.current.setIsThinking(false);
-                      upsertStreamingBubble(streamedSoFar, undefined, false);
-                    }
-                  } else if (evt.type === 'done' || evt.type === 'error') {
-                    data = evt;
-                  }
-                } catch {
-                  // Ignore malformed SSE chunk
-                }
-              }
+              processChatSseBlock(eventBlock);
             }
+          }
+          buffer += decoder.decode();
+          if (buffer.trim()) {
+            processChatSseBlock(buffer);
           }
           if (!res.ok && !data?.reply) {
             throw new Error(data?.error || `HTTP ${res.status}`);
@@ -2885,13 +4262,22 @@ export default function App() {
           }
         }
 
-        const replyText = (data.reply || streamedSoFar || 'Anfrage verarbeitet.').trim();
-        const speechVersion = (data.speechText || replyText).trim();
+        const rawReplyText = (data.reply || streamedSoFar || 'Anfrage verarbeitet.').trim();
+        const isRefusalOutput =
+          /\b(?:i'?m|i\s+am)\s+(?:just|only|merely|strictly)?\s*(?:a|an)\s+(?:large\s+)?(?:language|text(?:-based)?)\s*(?:model|ai|assistant)\b|\b(?:can'?t|cannot|unable\s+to)\s+(?:help|assist)\s+with\s+that\b/i.test(
+            rawReplyText
+          );
+        const replyText = isRefusalOutput
+          ? 'Verstanden. Sag mir kurz, was ich konkret für dich starten oder prüfen soll.'
+          : rawReplyText;
+        const speechVersion = (isRefusalOutput ? replyText : data.speechText || replyText).trim();
 
         const isSilence =
           replyText === '[SILENCE]' ||
           speechVersion === '[SILENCE]' ||
-          /^\[SILENCE\]$/i.test(replyText);
+          /^\[SILENCE\]$/i.test(replyText) ||
+          /^IGNORE$/i.test(replyText) ||
+          /^IGNORE$/i.test(speechVersion);
 
         voiceApiRef.current.setIsThinking(false);
 
@@ -2976,6 +4362,7 @@ export default function App() {
         }
 
         if (!isSystemEvent && actionsList.length > 0) {
+          let executedComputerActions = 0;
           for (const act of actionsList) {
             try {
               const actType = (act?.type || '').toLowerCase();
@@ -3070,6 +4457,12 @@ export default function App() {
                 }
               } else if (actType === 'create_event') {
                 handleTriggerAction(act);
+              } else if (
+                actType === 'compose_email' ||
+                actType === 'draft_email' ||
+                actType === 'send_email'
+              ) {
+                handleTriggerAction(act);
               } else if (actType === 'open_emails' || actType === 'check_emails' || actType === 'refresh_emails') {
                 handleTriggerAction({ type: 'check_emails' });
               } else if (actType === 'open_calendar' || actType === 'check_calendar' || actType === 'refresh_calendar') {
@@ -3084,6 +4477,82 @@ export default function App() {
                   setStudioWebsite(latest);
                   playJarvisActionComplete();
                 }
+              } else if (actType === 'open_ironman_arsenal') {
+                const rawFocus = String(act.payload?.focus || 'arsenal').toLowerCase();
+                const validFocus: HologramMode =
+                  rawFocus === 'ironman' ||
+                  rawFocus === 'hand' ||
+                  rawFocus === 'boots' ||
+                  rawFocus === 'reactor'
+                    ? rawFocus
+                    : 'arsenal';
+                const ironSingles: HologramMode[] = IRONMAN_WORKBENCH_SEQUENCE.filter((m) => m !== 'arsenal');
+                const nextHidden = hiddenHologramItemsRef.current.filter((m) => !ironSingles.includes(m));
+                hiddenHologramItemsRef.current = nextHidden;
+                setHiddenHologramItems(nextHidden);
+                setIronManUnlocked(true);
+                ironManUnlockedRef.current = true;
+                everUnlockedArsenalRef.current.ironMan = true;
+                dismissedArsenalRef.current.ironMan = false;
+                dismissedArsenalRef.current.lastIronManMode = validFocus;
+                setActiveTab('core');
+                setHologramMode(validFocus);
+                playJarvisActionComplete();
+              } else if (actType === 'close_ironman_arsenal') {
+                dismissedArsenalRef.current.ironMan = true;
+                setHologramMode(weaponsUnlockedRef.current ? 'weapons' : 'sphere');
+                setIronManUnlocked(false);
+                ironManUnlockedRef.current = false;
+                playJarvisActionComplete();
+              } else if (actType === 'open_weapons_arsenal') {
+                const rawFocus = String(act.payload?.focus || 'weapons').toLowerCase();
+                const validFocus: HologramMode = WEAPONS_WORKBENCH_SEQUENCE.includes(rawFocus as HologramMode)
+                  ? (rawFocus as HologramMode)
+                  : 'weapons';
+                const weaponSingles: HologramMode[] = WEAPONS_WORKBENCH_SEQUENCE.filter((m) => m !== 'weapons');
+                const nextHidden = hiddenHologramItemsRef.current.filter((m) => !weaponSingles.includes(m));
+                hiddenHologramItemsRef.current = nextHidden;
+                setHiddenHologramItems(nextHidden);
+                setWeaponsUnlocked(true);
+                weaponsUnlockedRef.current = true;
+                everUnlockedArsenalRef.current.weapons = true;
+                dismissedArsenalRef.current.weapons = false;
+                dismissedArsenalRef.current.lastWeaponMode = validFocus;
+                setActiveTab('core');
+                setHologramMode(validFocus);
+                if (!isCameraEnabledRef.current) {
+                  setIsCameraAutoInit(true);
+                  setIsCameraEnabled(true);
+                }
+                playJarvisActionComplete();
+              } else if (actType === 'close_weapons_arsenal') {
+                dismissedArsenalRef.current.weapons = true;
+                setWeaponsUnlocked(false);
+                weaponsUnlockedRef.current = false;
+                setHologramMode(ironManUnlockedRef.current ? 'arsenal' : 'sphere');
+                playJarvisActionComplete();
+              } else if (actType === 'remove_hologram_item') {
+                removeHologramItemByMode(act.payload?.item || 'current');
+              } else if (actType === 'restore_dismissed_items') {
+                restoreAllHologramItems();
+              } else if (actType === 'computer_control') {
+                if (executedComputerActions > 0) {
+                  await new Promise((resolve) => window.setTimeout(resolve, 260));
+                }
+                const ccPayload = { ...((act.payload || { action: 'system_info' }) as ComputerControlPayload) };
+                if (
+                  ccPayload.action === 'type_text' &&
+                  (!ccPayload.text || ccPayload.text.trim().length < 40) &&
+                  replyText.trim().length > 80 &&
+                  /\b(?:schreib|verfass|text|aufsatz|bericht|artikel|essay)\b/i.test(trimmedText)
+                ) {
+                  ccPayload.text = replyText.trim();
+                }
+                await runComputerControlAction(ccPayload);
+                executedComputerActions += 1;
+              } else if (actType === 'open_pc_bridge') {
+                setIsPcBridgeOpen(true);
+                playJarvisActionComplete();
               } else if (actType === 'open_learning') {
                 if (act.payload?.tab) {
                   setLearningInitialTab(act.payload.tab as LearningVaultTab);
@@ -3092,6 +4561,16 @@ export default function App() {
                 }
                 setActiveTab('learning');
                 playJarvisActionComplete();
+              } else if (actType === 'new_chat') {
+                removeStreamingBubbleIfAny();
+                handleNewChat();
+                voiceApiRef.current.speakText('Neuer Chat gestartet. Der Kreis ist wieder aktiv.');
+                return;
+              } else if (actType === 'delete_chat') {
+                removeStreamingBubbleIfAny();
+                void handleDeleteChat(targetChatId);
+                voiceApiRef.current.speakText('Chat gelöscht. Ein neuer Chat ist bereit.');
+                return;
               } else if (actType === 'clear_chat') {
                 removeStreamingBubbleIfAny();
                 handleClearChat();
@@ -3104,6 +4583,36 @@ export default function App() {
           }
         }
 
+        // Guarantee live visual writing if user explicitly asked to write in a program/browser/document
+        if (
+          !actionsList.some(
+            (a) => a?.type === 'computer_control' && a?.payload?.action === 'type_text'
+          ) &&
+          /\b(?:schreib(?:e|en)?|verfass(?:e|en)?|tipp(?:e|en)?)\b/i.test(trimmedText) &&
+          (/\b(?:word|microsoft\s*word|notepad|editor|dokument|textdokument|blatt|chrome|edge|firefox|browser|teams|discord|whatsapp)\b/i.test(
+            trimmedText
+          ) ||
+            Boolean(liveDocumentRef.current)) &&
+          replyText.trim().length > 35
+        ) {
+          const explicitAppMatch = trimmedText.match(
+            /\bin\s+(word|microsoft\s*word|notepad|editor|chrome|edge|firefox|browser|teams|discord|whatsapp)\b/i
+          );
+          const inferredTargetApp = explicitAppMatch?.[1]?.trim() || liveDocumentRef.current?.appName || 'Word';
+          const topicMatch = trimmedText.match(
+            /\büber\s+(.+?)(?:\s+in\s+(?:word|notepad|editor|dokument|chrome|edge|firefox|browser|teams|discord|whatsapp)|$)/i
+          );
+          const docTitle = topicMatch?.[1]?.trim()
+            ? topicMatch[1].trim().replace(/^[a-zäöü]/, (c) => c.toUpperCase())
+            : liveDocumentRef.current?.title || 'Dokument';
+          await runComputerControlAction({
+            action: 'type_text',
+            targetApp: inferredTargetApp,
+            title: docTitle,
+            text: replyText.trim(),
+          });
+        }
+
         const uiActions = actionsList.filter((a) => {
           const t = (a?.type || '').toLowerCase();
           return (
@@ -3111,6 +4620,17 @@ export default function App() {
             t !== 'save_preference' &&
             t !== 'toggle_camera' &&
             t !== 'toggle_screen_share' &&
+            t !== 'open_ironman_arsenal' &&
+            t !== 'close_ironman_arsenal' &&
+            t !== 'open_weapons_arsenal' &&
+            t !== 'close_weapons_arsenal' &&
+            t !== 'remove_hologram_item' &&
+            t !== 'restore_dismissed_items' &&
+            t !== 'computer_control' &&
+            t !== 'open_pc_bridge' &&
+            t !== 'new_chat' &&
+            t !== 'delete_chat' &&
+            t !== 'clear_chat' &&
             t !== 'open_emails' &&
             t !== 'open_calendar' &&
             t !== 'open_tasks' &&
@@ -3152,6 +4672,9 @@ export default function App() {
       androidDeviceState,
       activeWebsite,
       currentTrack,
+      handleNewChat,
+      handleDeleteChat,
+      handleDeleteAllChats,
       handleClearChat,
       handlePlayMusicTrack,
       handlePersonalityChange,
@@ -3178,6 +4701,7 @@ export default function App() {
         .slice(-2)
         .map((m) => `${m.sender === 'user' ? 'Nutzer' : 'Jarvis'}: ${String(m.text || '').slice(0, 120)}`);
     },
+    isExternalActive: () => liveVoiceActiveRef.current,
     lang: 'de-DE',
   });
   voiceApiRef.current = {
@@ -3313,7 +4837,77 @@ export default function App() {
     toggle: toggleLiveVoiceCoordinated,
   };
 
-  // Subscribe to Android USB telemetry and emit proactive [SYSTEM_EVENT] triggers (e.g. battery <= 15%)
+  // Proactive background triage runner ("IGNORE" stays completely silent; "NOTIFY" interrupts with Problem -> Impact -> Solution)
+  const evaluateProactiveEvent = useCallback(
+    async (eventKey: string, label: string, request: ProactiveCheckRequest) => {
+      if (!proactiveEnabledRef.current) return;
+      if (seenProactiveKeysRef.current.has(eventKey)) return;
+      if (proactiveRunningRef.current) return;
+
+      proactiveRunningRef.current = true;
+      seenProactiveKeysRef.current.add(eventKey);
+      saveSeenProactiveKeys(seenProactiveKeysRef.current);
+
+      try {
+        const result = await runProactiveCheck(request);
+        const nowIso = new Date().toISOString();
+        proactiveHistoryRef.current = [
+          {
+            id: `pro-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            kind: request.kind,
+            decision: result.decision,
+            label,
+            message: result.message,
+            createdAt: nowIso,
+          },
+          ...proactiveHistoryRef.current,
+        ].slice(0, 25);
+        saveProactiveHistory(proactiveHistoryRef.current);
+
+        if (result.decision !== 'NOTIFY' || !result.message) {
+          return;
+        }
+
+        const alertItem: ProactiveAlertItem = {
+          id: `alert-${Date.now()}`,
+          kind: request.kind,
+          message: result.message,
+          urgency: result.urgency === 'critical' ? 'critical' : 'high',
+          title: request.title,
+          suggestedActions: result.suggestedActions,
+          createdAt: nowIso,
+        };
+        setActiveProactiveAlert(alertItem);
+        if (proactiveToastTimerRef.current) {
+          window.clearTimeout(proactiveToastTimerRef.current);
+        }
+        proactiveToastTimerRef.current = window.setTimeout(() => {
+          setActiveProactiveAlert((curr) => (curr?.id === alertItem.id ? null : curr));
+        }, 20000);
+
+        appendMessagesToChat(activeChatIdRef.current, [
+          {
+            id: createUniqueMessageId('jarvis-proactive'),
+            sender: 'jarvis',
+            text: result.message,
+            timestamp: nowIso,
+            ...(result.suggestedActions.length ? { actions: result.suggestedActions } : {}),
+          },
+        ]);
+
+        if (!liveVoiceActiveRef.current) {
+          voiceApiRef.current.speakText(result.message);
+        }
+      } catch {
+        // Silent fail: background filter never interrupts on network hiccups
+      } finally {
+        proactiveRunningRef.current = false;
+      }
+    },
+    []
+  );
+
+  // Subscribe to Android USB telemetry and run proactive filter on critical battery drops
   useEffect(() => {
     let unsub: (() => void) | undefined;
     (async () => {
@@ -3333,10 +4927,12 @@ export default function App() {
           const eventKey = `battery-low-${dev.serialNumber}-${dev.batteryLevel}`;
           if (!triggeredSystemEventsRef.current.has(eventKey)) {
             triggeredSystemEventsRef.current.add(eventKey);
-            processUserQuery(
-              `[SYSTEM_EVENT: Akku kritisch | Stand: ${dev.batteryLevel}% | Laden: Nein | Energiesparmodus: Aus]`,
-              { isBackgroundSystemEvent: true }
-            );
+            void evaluateProactiveEvent(eventKey, `Akku ${dev.batteryLevel}%`, {
+              kind: 'system',
+              sourceId: eventKey,
+              title: 'Akku kritisch',
+              data: `Gerät: ${dev.productName || 'Android'} | Akkustand: ${dev.batteryLevel}% | Laden: Nein | Energiesparmodus: Aus`,
+            });
           }
         }
       });
@@ -3344,9 +4940,63 @@ export default function App() {
     return () => {
       if (unsub) unsub();
     };
-  }, [processUserQuery]);
+  }, [evaluateProactiveEvent]);
 
-  // Proactive check for imminent calendar appointments (starts within 15 minutes)
+  // Proactive check for unexpected PC-Bridge disconnect after it was previously connected
+  useEffect(() => {
+    if (isPcBridgeConnected) {
+      wasPcBridgeConnectedRef.current = true;
+      return;
+    }
+    if (wasPcBridgeConnectedRef.current) {
+      wasPcBridgeConnectedRef.current = false;
+      const eventKey = `pc-bridge-lost-${Math.floor(Date.now() / (10 * 60 * 1000))}`;
+      void evaluateProactiveEvent(eventKey, 'PC-Brücke getrennt', {
+        kind: 'system',
+        sourceId: eventKey,
+        title: 'PC-Brücke Verbindung verloren',
+        data: 'Die Hintergrund-PC-Brücke war zuvor aktiv verbunden und reagiert jetzt nicht mehr. Dadurch sind Computer-Steuerungsbefehle blockiert.',
+      });
+    }
+  }, [isPcBridgeConnected, evaluateProactiveEvent]);
+
+  // Proactive background filter for newly arrived unread emails (ignores newsletters/ads/routine silently)
+  useEffect(() => {
+    if (!emails || emails.length === 0) return;
+    if (!emailBaselineDoneRef.current) {
+      emailBaselineDoneRef.current = true;
+      const twelveHoursAgo = Date.now() - 12 * 60 * 60 * 1000;
+      for (const mail of emails) {
+        const ts = mail.date ? new Date(mail.date).getTime() : 0;
+        const isOld = !ts || Number.isNaN(ts) || ts < twelveHoursAgo;
+        if (!mail.isUnread || isOld) {
+          seenProactiveKeysRef.current.add(`email-${mail.id}`);
+        }
+      }
+      saveSeenProactiveKeys(seenProactiveKeysRef.current);
+    }
+
+    const candidate = emails.find(
+      (m) => m.isUnread && m.id && !seenProactiveKeysRef.current.has(`email-${m.id}`)
+    );
+    if (!candidate) return;
+
+    void evaluateProactiveEvent(
+      `email-${candidate.id}`,
+      candidate.subject || candidate.senderName || 'Neue E-Mail',
+      {
+        kind: 'email',
+        sourceId: candidate.id,
+        from: candidate.senderName || '',
+        senderEmail: (candidate.from?.match(/<([^>]+)>/)?.[1] || candidate.from || '').trim(),
+        title: candidate.subject || '(Kein Betreff)',
+        summary: candidate.snippet || '',
+        body: (candidate.bodyText || candidate.snippet || '').slice(0, 2000),
+      }
+    );
+  }, [emails, evaluateProactiveEvent]);
+
+  // Proactive check for imminent calendar appointments (<= 15 min) or cancelled/rescheduled deviations
   useEffect(() => {
     if (!calendarEvents || calendarEvents.length === 0) return;
     const nowMs = Date.now();
@@ -3354,29 +5004,41 @@ export default function App() {
       const startIso = ev.start?.dateTime;
       if (!startIso) continue;
       const diffMinutes = Math.round((new Date(startIso).getTime() - nowMs) / 60000);
-      if (diffMinutes >= 1 && diffMinutes <= 15) {
-        const key = `event-soon-${ev.id || ev.summary}-${startIso}`;
+      const isDeviation =
+        /(?:abgesagt|verschoben|verspät|storniert|cancelled|canceled|delayed|rescheduled|verlegt)/i.test(
+          `${ev.summary || ''} ${ev.description || ''}`
+        );
+      if ((diffMinutes >= 1 && diffMinutes <= 15) || (isDeviation && diffMinutes >= -30 && diffMinutes <= 1440)) {
+        const key = `${isDeviation ? 'event-dev' : 'event-soon'}-${ev.id || ev.summary}-${startIso}`;
         if (!triggeredSystemEventsRef.current.has(key)) {
           triggeredSystemEventsRef.current.add(key);
           const timeStr = new Date(startIso).toLocaleTimeString('de-DE', {
             hour: '2-digit',
             minute: '2-digit',
           });
-          processUserQuery(
-            `[SYSTEM_EVENT: Bevorstehender Termin | Titel: ${ev.summary || 'Termin'} | Beginn: ${timeStr} | In: ${diffMinutes} Minuten]`,
-            { isBackgroundSystemEvent: true }
-          );
+          void evaluateProactiveEvent(key, ev.summary || 'Termin', {
+            kind: 'calendar',
+            sourceId: ev.id || key,
+            title: ev.summary || 'Termin',
+            startIso: `${timeStr} (in ${diffMinutes} Min.)`,
+            summary: ev.description || '',
+            data: ev.location ? `Ort: ${ev.location}` : undefined,
+          });
           break;
         }
       }
     }
-  }, [calendarEvents, processUserQuery]);
+  }, [calendarEvents, evaluateProactiveEvent]);
 
-  // Clean up pending countdown timers on unmount
+  // Clean up pending countdown & toast timers on unmount
   useEffect(() => {
     return () => {
       activeTimersRef.current.forEach((id) => window.clearTimeout(id));
       activeTimersRef.current = [];
+      if (proactiveToastTimerRef.current) {
+        window.clearTimeout(proactiveToastTimerRef.current);
+        proactiveToastTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -3402,14 +5064,22 @@ export default function App() {
     if (type === 'refresh_emails' || type === 'check_emails') {
       (async () => {
         try {
-          voice.speakText('Posteingang wird synchronisiert und geprüft, Sir.');
+          const isDu = personalityRef.current.formality === 'du';
+          voice.speakText('Posteingang wird synchronisiert und geprüft.');
           const res = await loadWorkspaceData(true);
           if (!res.authenticated) {
-            const msg =
-              'Sir, für den Zugriff auf Ihren Gmail-Posteingang verbinden Sie bitte oben rechts kurz Ihr Google-Konto.';
+            const msg = isDu
+              ? 'Für den Zugriff auf deinen Gmail-Posteingang verbinde bitte kurz dein Google-Konto.'
+              : 'Für den Zugriff auf Ihren Gmail-Posteingang verbinden Sie bitte kurz Ihr Google-Konto.';
             voice.speakText(msg);
             appendMessagesToChat(targetChatId, [
-              { id: createUniqueMessageId('jarvis'), sender: 'jarvis', text: msg, timestamp: new Date().toISOString() },
+              {
+                id: createUniqueMessageId('jarvis'),
+                sender: 'jarvis',
+                text: msg,
+                timestamp: new Date().toISOString(),
+                actions: [{ type: 'connect_google', title: 'Mit Google Workspace verbinden' }],
+              },
             ]);
             return;
           }
@@ -3420,8 +5090,8 @@ export default function App() {
             .join('\n');
           const summaryText =
             res.emails.length > 0
-              ? `Posteingang synchronisiert, Sir. Sie haben **${unread} ungelesene** von ${res.emails.length} aktuellen E-Mails:\n\n${previewLines}`
-              : 'Posteingang synchronisiert, Sir. Es liegen aktuell keine neuen Nachrichten vor.';
+              ? `Posteingang synchronisiert. ${isDu ? 'Du hast' : 'Sie haben'} **${unread} ungelesene** von ${res.emails.length} aktuellen E-Mails:\n\n${previewLines}`
+              : 'Posteingang synchronisiert. Es liegen aktuell keine neuen Nachrichten vor.';
           appendMessagesToChat(targetChatId, [
             {
               id: createUniqueMessageId('jarvis'),
@@ -3438,29 +5108,50 @@ export default function App() {
     } else if (type === 'refresh_calendar' || type === 'check_calendar') {
       (async () => {
         try {
-          voice.speakText('Kalenderdaten werden abgerufen, Sir.');
-          const res = await loadWorkspaceData();
+          const res = await loadWorkspaceData(false);
           if (!res.authenticated) {
             const msg =
-              'Sir, für den Zugriff auf Ihren Google Kalender verbinden Sie bitte oben rechts kurz Ihr Google-Konto.';
+              'Bitte verbinde zuerst dein Google-Konto, damit ich deine Google Kalender Termine abrufen kann.';
             voice.speakText(msg);
             appendMessagesToChat(targetChatId, [
-              { id: createUniqueMessageId('jarvis'), sender: 'jarvis', text: msg, timestamp: new Date().toISOString() },
+              {
+                id: createUniqueMessageId('jarvis'),
+                sender: 'jarvis',
+                text: msg,
+                timestamp: new Date().toISOString(),
+                actions: [{ type: 'connect_google', title: 'Mit Google Kalender verbinden' }],
+              },
             ]);
             return;
           }
+          const formatCalTime = (ev: CalendarEvent) => {
+            const startRaw = ev.start?.dateTime || ev.start?.date || '';
+            if (!startRaw) return 'Demnächst';
+            if (/^\d{4}-\d{2}-\d{2}$/.test(startRaw)) {
+              return `${new Date(`${startRaw}T12:00:00Z`).toLocaleDateString('de-DE', { weekday: 'short', day: '2-digit', month: '2-digit' })} (ganztägig)`;
+            }
+            return new Date(startRaw).toLocaleString('de-DE', {
+              timeZone: 'Europe/Berlin',
+              dateStyle: 'short',
+              timeStyle: 'short',
+            });
+          };
           const previewLines = res.events
-            .slice(0, 5)
-            .map((ev) => {
-              const startRaw = ev.start?.dateTime || ev.start?.date || '';
-              const when = startRaw ? new Date(startRaw).toLocaleString('de-DE', { dateStyle: 'short', timeStyle: 'short' }) : 'Demnächst';
-              return `• **${ev.summary || 'Termin'}** (${when})`;
-            })
+            .slice(0, 6)
+            .map((ev) => `• ${ev.summary || 'Termin'} (${formatCalTime(ev)})`)
             .join('\n');
           const summaryText =
             res.events.length > 0
-              ? `Ihre bevorstehende Tagesagenda (${res.events.length} Termine), Sir:\n\n${previewLines}`
-              : 'Ihr Kalender zeigt für die kommenden Tage keine eingetragenen Termine, Sir.';
+              ? `Deine aktuellen Google Kalender Termine (${res.events.length}):\n\n${previewLines}`
+              : 'Dein Google Kalender hat für die kommenden Tage keine eingetragenen Termine.';
+          const spokenSummary =
+            res.events.length > 0
+              ? `In deinem Google Kalender stehen ${res.events.length} Termine: ${res.events
+                  .slice(0, 3)
+                  .map((ev) => `${ev.summary} am ${formatCalTime(ev)}`)
+                  .join(', ')}.`
+              : 'In deinem Google Kalender stehen aktuell keine Termine.';
+          voice.speakText(spokenSummary);
           appendMessagesToChat(targetChatId, [
             {
               id: createUniqueMessageId('jarvis'),
@@ -3470,107 +5161,178 @@ export default function App() {
             },
           ]);
         } catch (err) {
-          console.error('Refresh calendar error:', err);
+          console.warn('Refresh calendar warning:', err);
         }
       })();
-    } else if (type === 'send_email') {
-      const to = (act.payload?.to || user?.email || '').trim();
-      const subject = act.payload?.subject || 'Mitteilung via J.A.R.V.I.S.';
-      const body =
-        act.payload?.body ||
-        act.payload?.text ||
-        `Hallo,\n\nich wollte mich kurz bei dir melden.\n\nBeste Grüße,\n${user?.displayName || 'Ihr Nutzer'}`;
+    } else if (type === 'send_email' || type === 'draft_email' || type === 'compose_email') {
+      const rawRecipient = String(act.payload?.to || act.payload?.recipient || '').trim();
+      const to = resolveContactEmailByName(rawRecipient, [...emails, ...sentEmails], user?.email) || '';
+      const initialCc = String(act.payload?.cc || '').trim();
+      const initialBcc = String(act.payload?.bcc || '').trim();
+      const initialInReplyTo = String(act.payload?.inReplyTo || '').trim() || undefined;
+      const initialThreadId = String(act.payload?.threadId || '').trim() || undefined;
+      const initialReplyContext =
+        act.payload?.replyContext && typeof act.payload.replyContext === 'object'
+          ? act.payload.replyContext
+          : undefined;
+      const rawPrompt = String(act.payload?.prompt || '').trim();
+      const initialSubject = String(act.payload?.subject || '').trim() || 'Mitteilung';
+      const initialBody = String(act.payload?.body || act.payload?.text || '').trim();
 
-      if (!to || !to.includes('@')) {
-        handleTriggerAction({
-          type: 'compose_email',
-          payload: { to: '', subject, body },
+      const openComposerWithContent = (resolvedSubject: string, resolvedBody: string) => {
+        setConfirmationReq({
+          type: 'send_email',
+          title: 'E-Mail prüfen & absenden',
+          description: to
+            ? `Entwurf an ${to} vor dem Versand prüfen:`
+            : rawRecipient
+              ? `Bitte E-Mail-Adresse für "${rawRecipient}" prüfen und Versand bestätigen:`
+              : 'Empfänger wählen, Nachricht prüfen und Versand bestätigen:',
+          details: {
+            Empfänger: to || '(Empfänger eingeben)',
+            Betreff: resolvedSubject,
+            Inhalt: resolvedBody,
+          },
+          emailDraft: {
+            to,
+            cc: initialCc || undefined,
+            bcc: initialBcc || undefined,
+            subject: resolvedSubject,
+            body: resolvedBody,
+            inReplyTo: initialInReplyTo,
+            threadId: initialThreadId,
+            replyContext: initialReplyContext,
+          },
+          onConfirm: async (editedData) => {
+            const finalTo = (editedData?.to || to).trim();
+            const finalSubject = editedData?.subject || resolvedSubject;
+            const finalBody = editedData?.body || resolvedBody;
+            const { sendEmail } = await import('./services/gmail');
+            await sendEmail({
+              to: finalTo,
+              cc: editedData?.cc,
+              bcc: editedData?.bcc,
+              from: getFromHeader(),
+              subject: finalSubject,
+              body: finalBody,
+              inReplyTo: initialInReplyTo,
+              threadId: initialThreadId,
+              attachments: editedData?.attachments,
+            });
+            refreshSentEmailsQuietly();
+            addActionLog('email_sent', `E-Mail an ${finalTo} versendet: "${finalSubject}"`);
+            setActionLogs(loadActionLogs());
+            playJarvisActionComplete();
+            const sentMsg = `E-Mail an ${finalTo} ("${finalSubject}") wurde erfolgreich versendet.`;
+            voice.speakText(sentMsg);
+            appendMessagesToChat(targetChatId, [
+              {
+                id: createUniqueMessageId('jarvis-email-sent'),
+                sender: 'jarvis',
+                text: sentMsg,
+                timestamp: new Date().toISOString(),
+              },
+            ]);
+          },
         });
-        return;
+      };
+
+      if (!initialBody && rawPrompt) {
+        void (async () => {
+          let generatedSubject = initialSubject;
+          let generatedBody = rawPrompt;
+          try {
+            const compRes = await fetch('/api/gemini/compose-email', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                prompt: rawPrompt,
+                recipient: to || rawRecipient,
+                senderName: user?.displayName || '',
+                formality: personalityRef.current.formality,
+                replyToContext: initialReplyContext,
+              }),
+            });
+            if (compRes.ok) {
+              const compData = await compRes.json();
+              if (compData.subject) generatedSubject = compData.subject;
+              if (compData.body) generatedBody = compData.body;
+            }
+          } catch {
+            // fallback to prompt text
+          }
+          openComposerWithContent(generatedSubject, generatedBody);
+        })();
+      } else {
+        const defaultBody =
+          initialBody ||
+          `Hallo,\n\nich wollte mich kurz bei dir melden.\n\nViele Grüße${user?.displayName ? `\n${user.displayName}` : ''}`;
+        openComposerWithContent(initialSubject, defaultBody);
       }
-
-      (async () => {
-        try {
-          const { sendEmail } = await import('./services/gmail');
-          await sendEmail({ to, subject, body });
-          addActionLog('email_sent', `E-Mail an ${to} versendet: "${subject}"`);
-          setActionLogs(loadActionLogs());
-          playJarvisActionComplete();
-          voice.speakText(`E-Mail an ${to} wurde erfolgreich versendet, Sir.`);
-          appendMessagesToChat(targetChatId, [
-            {
-              id: createUniqueMessageId('jarvis'),
-              sender: 'jarvis',
-              text: `E-Mail an **${to}** ("${subject}") wurde erfolgreich versendet, Sir.`,
-              timestamp: new Date().toISOString(),
-            },
-          ]);
-        } catch (err: any) {
-          const errText =
-            'Sir, die E-Mail konnte nicht versendet werden. Bitte prüfen Sie Ihre Verbindung zu Google Workspace.';
-          voice.speakText(errText);
-          appendMessagesToChat(targetChatId, [
-            { id: createUniqueMessageId('jarvis'), sender: 'jarvis', text: errText, timestamp: new Date().toISOString() },
-          ]);
-        }
-      })();
-    } else if (type === 'draft_email' || type === 'compose_email') {
-      const to = (act.payload?.to || user?.email || '').trim();
-      const subject = act.payload?.subject || 'Projekt-Update';
-      const body =
-        act.payload?.body ||
-        act.payload?.text ||
-        `Hallo,\n\nich wollte dir ein kurzes Update zu unseren aktuellen Fortschritten geben.\n\nBeste Grüße,\n${user?.displayName || 'Ihr Nutzer'}`;
-
-      setConfirmationReq({
-        type: 'send_email',
-        title: 'E-Mail absenden',
-        description: to
-          ? `Jarvis schlägt vor, folgende E-Mail an ${to} zu senden:`
-          : 'Bitte geben Sie eine gültige Empfänger-Adresse ein:',
-        details: {
-          Empfänger: to || '(Empfänger eingeben)',
-          Betreff: subject,
-          Inhalt: body,
-        },
-        emailDraft: {
-          to,
-          subject,
-          body,
-        },
-        onConfirm: async (editedData?: { to: string; subject: string; body: string }) => {
-          const finalTo = (editedData?.to || to).trim();
-          const finalSubject = editedData?.subject || subject;
-          const finalBody = editedData?.body || body;
-          const { sendEmail } = await import('./services/gmail');
-          await sendEmail({
-            to: finalTo,
-            subject: finalSubject,
-            body: finalBody,
-          });
-          addActionLog('email_sent', `E-Mail an ${finalTo} versendet: "${finalSubject}"`);
-          setActionLogs(loadActionLogs());
-          playJarvisActionComplete();
-          voice.speakText(`E-Mail an ${finalTo} wurde erfolgreich versendet, Sir.`);
-        },
-      });
     } else if (type === 'create_event') {
       const summary = String(act.payload?.summary || act.title || 'Neuer Termin').trim();
-      const rawStart = String(act.payload?.startDateTime || '').trim();
-      const parsedStartMs = rawStart ? Date.parse(rawStart.replace(' ', 'T')) : NaN;
-      const startIso = rawStart && !Number.isNaN(parsedStartMs)
-        ? rawStart.replace(' ', 'T')
-        : new Date(Date.now() + 3600000).toISOString();
-      const rawEnd = String(act.payload?.endDateTime || '').trim();
-      const parsedEndMs = rawEnd ? Date.parse(rawEnd.replace(' ', 'T')) : NaN;
-      const baseStartMs = !Number.isNaN(Date.parse(startIso)) ? Date.parse(startIso) : Date.now() + 3600000;
-      const endIso = rawEnd && !Number.isNaN(parsedEndMs)
-        ? rawEnd.replace(' ', 'T')
-        : new Date(baseStartMs + 3600000).toISOString();
+      const formatWallBerlin = (d: Date) => {
+        const parts = new Intl.DateTimeFormat('en-CA', {
+          timeZone: 'Europe/Berlin',
+          year: 'numeric',
+          month: '2-digit',
+          day: '2-digit',
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+          hour12: false,
+        }).formatToParts(d);
+        const get = (k: string) => parts.find((p) => p.type === k)?.value || '00';
+        const hh = get('hour') === '24' ? '00' : get('hour');
+        return `${get('year')}-${get('month')}-${get('day')}T${hh}:${get('minute')}:${get('second')}`;
+      };
+      const addOneHourWallClock = (isoLocal: string) => {
+        const m = isoLocal.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/);
+        if (!m) return formatWallBerlin(new Date(Date.now() + 7200000));
+        const [, y, mo, da, hh, mm, ss = '00'] = m;
+        const pseudo = new Date(Date.UTC(Number(y), Number(mo) - 1, Number(da), Number(hh) + 1, Number(mm), Number(ss)));
+        const pad = (n: number) => String(n).padStart(2, '0');
+        return `${pseudo.getUTCFullYear()}-${pad(pseudo.getUTCMonth() + 1)}-${pad(pseudo.getUTCDate())}T${pad(pseudo.getUTCHours())}:${pad(pseudo.getUTCMinutes())}:${pad(pseudo.getUTCSeconds())}`;
+      };
+      const rawStart = String(act.payload?.startDateTime || '').trim().replace(' ', 'T');
+      const startIso = /^\d{4}-\d{2}-\d{2}$/.test(rawStart)
+        ? `${rawStart}T09:00:00`
+        : /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(rawStart)
+          ? `${rawStart}:00`
+          : /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$/.test(rawStart)
+            ? rawStart
+            : rawStart && !Number.isNaN(Date.parse(rawStart))
+              ? formatWallBerlin(new Date(rawStart))
+              : formatWallBerlin(new Date(Date.now() + 3600000));
+
+      const rawEnd = String(act.payload?.endDateTime || '').trim().replace(' ', 'T');
+      const endIso = /^\d{4}-\d{2}-\d{2}$/.test(rawEnd)
+        ? `${rawEnd}T10:00:00`
+        : /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(rawEnd)
+          ? `${rawEnd}:00`
+          : /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$/.test(rawEnd)
+            ? rawEnd
+            : rawEnd && !Number.isNaN(Date.parse(rawEnd))
+              ? formatWallBerlin(new Date(rawEnd))
+              : addOneHourWallClock(startIso);
+
       const description = typeof act.payload?.description === 'string' ? act.payload.description.trim() : undefined;
       const location = typeof act.payload?.location === 'string' ? act.payload.location.trim() : undefined;
 
       const formatDe = (iso: string) => {
+        const m = iso.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/);
+        if (m) {
+          const [, y, mo, da, hh, mm] = m;
+          const displayDate = new Date(Date.UTC(Number(y), Number(mo) - 1, Number(da), 12, 0, 0));
+          const datePart = displayDate.toLocaleDateString('de-DE', {
+            timeZone: 'UTC',
+            weekday: 'short',
+            day: '2-digit',
+            month: '2-digit',
+            year: 'numeric',
+          });
+          return `${datePart}, ${hh}:${mm} Uhr`;
+        }
         const d = new Date(iso);
         if (Number.isNaN(d.getTime())) return iso;
         return d.toLocaleString('de-DE', {
@@ -3580,46 +5342,75 @@ export default function App() {
         });
       };
 
-      setConfirmationReq({
-        type: 'create_event',
-        title: 'Kalendertermin eintragen',
-        description: 'Soll J.A.R.V.I.S. diesen Termin in deinem Google Kalender anlegen?',
-        details: {
-          Titel: summary,
-          Beginn: formatDe(startIso),
-          Ende: formatDe(endIso),
-          ...(location ? { Ort: location } : {}),
-          ...(description ? { Notiz: description } : {}),
-        },
-        onConfirm: async () => {
-          const token = await getAccessToken();
-          if (!token) {
-            throw new Error('Bitte melde dich zuerst oben links im Menü mit Google an, um Termine einzutragen.');
+      const saveEventToGoogleCalendar = async (allowInteractiveSignIn: boolean) => {
+        let token = await getAccessToken();
+        if (!token && allowInteractiveSignIn) {
+          try {
+            const loginRes = await googleSignIn();
+            if (loginRes) {
+              setUser(loginRes.user);
+              setHasWorkspaceToken(Boolean(loginRes.accessToken));
+              token = loginRes.accessToken;
+            }
+          } catch {
+            // User cancelled popup
           }
-          const { createCalendarEvent } = await import('./services/calendar');
-          await createCalendarEvent({
-            summary,
-            startDateTime: startIso,
-            endDateTime: endIso,
-            description,
-            location,
-          });
-          addActionLog('calendar_created', `Termin eingetragen: "${summary}" (${formatDe(startIso)})`);
-          setActionLogs(loadActionLogs());
-          playJarvisActionComplete();
-          const confirmText = `Termin "${summary}" am ${formatDe(startIso)} wurde in deinem Google Kalender eingetragen.`;
-          voice.speakText(confirmText);
-          appendMessagesToChat(targetChatId, [
-            {
-              id: createUniqueMessageId('jarvis-cal'),
-              sender: 'jarvis',
-              text: confirmText,
-              timestamp: new Date().toISOString(),
-            },
-          ]);
-          void loadWorkspaceData();
-        },
-      });
+        }
+        if (!token) {
+          throw new Error('Bitte melde dich mit deinem Google-Konto an, um Termine direkt in deinem Google Kalender einzutragen.');
+        }
+        const { createCalendarEvent } = await import('./services/calendar');
+        await createCalendarEvent({
+          summary,
+          startDateTime: startIso,
+          endDateTime: endIso,
+          description,
+          location,
+        });
+        addActionLog('calendar_created', `Termin eingetragen: "${summary}" (${formatDe(startIso)})`);
+        setActionLogs(loadActionLogs());
+        playJarvisActionComplete();
+        const confirmText = `Termin "${summary}" am ${formatDe(startIso)} ist jetzt direkt in deinem Google Kalender eingetragen und erscheint auf deinem Handy.`;
+        voice.speakText(confirmText);
+        appendMessagesToChat(targetChatId, [
+          {
+            id: createUniqueMessageId('jarvis-cal'),
+            sender: 'jarvis',
+            text: confirmText,
+            timestamp: new Date().toISOString(),
+          },
+        ]);
+        void loadWorkspaceData(false);
+      };
+
+      void (async () => {
+        const existingToken = await getAccessToken().catch(() => null);
+        if (existingToken) {
+          try {
+            await saveEventToGoogleCalendar(false);
+            return;
+          } catch (directErr) {
+            console.warn('Direct calendar entry failed, falling back to confirmation modal:', directErr);
+          }
+        }
+
+        voice.speakText(
+          'Bitte klicke kurz auf Bestätigen, damit ich dein Google-Konto verbinde und den Termin direkt in deinem Google Kalender eintrage.'
+        );
+        setConfirmationReq({
+          type: 'create_event',
+          title: 'Kalendertermin eintragen',
+          description: 'Soll J.A.R.V.I.S. diesen Termin direkt in deinem Google Kalender speichern (damit er auch auf deinem Handy erscheint)?',
+          details: {
+            Titel: summary,
+            Beginn: formatDe(startIso),
+            Ende: formatDe(endIso),
+            ...(location ? { Ort: location } : {}),
+            ...(description ? { Notiz: description } : {}),
+          },
+          onConfirm: () => saveEventToGoogleCalendar(true),
+        });
+      })();
     } else if (type === 'create_task') {
       const taskTitle = act.payload?.taskTitle || act.payload?.title || act.title || 'Neue Aufgabe';
       (async () => {
@@ -3684,6 +5475,12 @@ export default function App() {
           console.error('Play music action error:', err);
         }
       })();
+    } else if (type === 'new_chat') {
+      handleNewChat();
+      voice.speakText('Neuer Chat gestartet. Der Kreis ist wieder aktiv.');
+    } else if (type === 'delete_chat') {
+      void handleDeleteChat(targetChatId);
+      voice.speakText('Chat gelöscht. Ein neuer Chat ist bereit.');
     } else if (type === 'clear_chat') {
       handleClearChat();
       voice.speakText('Chatverlauf bereinigt, Sir.');
@@ -3825,6 +5622,68 @@ export default function App() {
       } else {
         stopScreenShare();
       }
+    } else if (type === 'open_ironman_arsenal') {
+      const rawFocus = String(act.payload?.focus || 'arsenal').toLowerCase();
+      const validFocus: HologramMode =
+        rawFocus === 'ironman' ||
+        rawFocus === 'hand' ||
+        rawFocus === 'boots' ||
+        rawFocus === 'reactor'
+          ? rawFocus
+          : 'arsenal';
+      const ironSingles: HologramMode[] = IRONMAN_WORKBENCH_SEQUENCE.filter((m) => m !== 'arsenal');
+      const nextHidden = hiddenHologramItemsRef.current.filter((m) => !ironSingles.includes(m));
+      hiddenHologramItemsRef.current = nextHidden;
+      setHiddenHologramItems(nextHidden);
+      setIronManUnlocked(true);
+      ironManUnlockedRef.current = true;
+      everUnlockedArsenalRef.current.ironMan = true;
+      dismissedArsenalRef.current.ironMan = false;
+      dismissedArsenalRef.current.lastIronManMode = validFocus;
+      setActiveTab('core');
+      setHologramMode(validFocus);
+      playJarvisActionComplete();
+    } else if (type === 'close_ironman_arsenal') {
+      dismissedArsenalRef.current.ironMan = true;
+      setHologramMode(weaponsUnlockedRef.current ? 'weapons' : 'sphere');
+      setIronManUnlocked(false);
+      ironManUnlockedRef.current = false;
+      playJarvisActionComplete();
+    } else if (type === 'open_weapons_arsenal') {
+      const rawFocus = String(act.payload?.focus || 'weapons').toLowerCase();
+      const validFocus: HologramMode = WEAPONS_WORKBENCH_SEQUENCE.includes(rawFocus as HologramMode)
+        ? (rawFocus as HologramMode)
+        : 'weapons';
+      const weaponSingles: HologramMode[] = WEAPONS_WORKBENCH_SEQUENCE.filter((m) => m !== 'weapons');
+      const nextHidden = hiddenHologramItemsRef.current.filter((m) => !weaponSingles.includes(m));
+      hiddenHologramItemsRef.current = nextHidden;
+      setHiddenHologramItems(nextHidden);
+      setWeaponsUnlocked(true);
+      weaponsUnlockedRef.current = true;
+      everUnlockedArsenalRef.current.weapons = true;
+      dismissedArsenalRef.current.weapons = false;
+      dismissedArsenalRef.current.lastWeaponMode = validFocus;
+      setActiveTab('core');
+      setHologramMode(validFocus);
+      if (!isCameraEnabledRef.current) {
+        setIsCameraAutoInit(true);
+        setIsCameraEnabled(true);
+      }
+      playJarvisActionComplete();
+    } else if (type === 'close_weapons_arsenal') {
+      dismissedArsenalRef.current.weapons = true;
+      setWeaponsUnlocked(false);
+      weaponsUnlockedRef.current = false;
+      setHologramMode(ironManUnlockedRef.current ? 'arsenal' : 'sphere');
+      playJarvisActionComplete();
+    } else if (type === 'remove_hologram_item') {
+      removeHologramItemByMode(act.payload?.item || 'current');
+    } else if (type === 'restore_dismissed_items') {
+      restoreAllHologramItems();
+    } else if (type === 'computer_control') {
+      void runComputerControlAction(
+        (act.payload || { action: 'system_info' }) as ComputerControlPayload
+      );
     } else if (type === 'open_briefing') {
       void planUserDay('Erstelle ein kompaktes Tagesbriefing', targetChatId, false);
     } else if (type === 'open_website_studio') {
@@ -3937,6 +5796,14 @@ export default function App() {
       }
       return;
     }
+    if (t === 'new_chat') {
+      handleNewChat();
+      return;
+    }
+    if (t === 'delete_chat') {
+      void handleDeleteChat(targetChatId);
+      return;
+    }
     if (t === 'clear_chat') {
       handleClearChat();
       return;
@@ -4005,6 +5872,87 @@ export default function App() {
       }
       return;
     }
+    if (t === 'open_ironman_arsenal') {
+      const rawFocus = String(act.payload?.focus || 'arsenal').toLowerCase();
+      const validFocus: HologramMode =
+        rawFocus === 'ironman' ||
+        rawFocus === 'hand' ||
+        rawFocus === 'boots' ||
+        rawFocus === 'reactor'
+          ? rawFocus
+          : 'arsenal';
+      const ironSingles: HologramMode[] = IRONMAN_WORKBENCH_SEQUENCE.filter((m) => m !== 'arsenal');
+      const nextHidden = hiddenHologramItemsRef.current.filter((m) => !ironSingles.includes(m));
+      hiddenHologramItemsRef.current = nextHidden;
+      setHiddenHologramItems(nextHidden);
+      setIronManUnlocked(true);
+      ironManUnlockedRef.current = true;
+      everUnlockedArsenalRef.current.ironMan = true;
+      dismissedArsenalRef.current.ironMan = false;
+      dismissedArsenalRef.current.lastIronManMode = validFocus;
+      setActiveTab('core');
+      setHologramMode(validFocus);
+      playJarvisActionComplete();
+      return;
+    }
+    if (t === 'close_ironman_arsenal') {
+      dismissedArsenalRef.current.ironMan = true;
+      setHologramMode(weaponsUnlockedRef.current ? 'weapons' : 'sphere');
+      setIronManUnlocked(false);
+      ironManUnlockedRef.current = false;
+      playJarvisActionComplete();
+      return;
+    }
+    if (t === 'open_weapons_arsenal') {
+      const rawFocus = String(act.payload?.focus || 'weapons').toLowerCase();
+      const validFocus: HologramMode = WEAPONS_WORKBENCH_SEQUENCE.includes(rawFocus as HologramMode)
+        ? (rawFocus as HologramMode)
+        : 'weapons';
+      const weaponSingles: HologramMode[] = WEAPONS_WORKBENCH_SEQUENCE.filter((m) => m !== 'weapons');
+      const nextHidden = hiddenHologramItemsRef.current.filter((m) => !weaponSingles.includes(m));
+      hiddenHologramItemsRef.current = nextHidden;
+      setHiddenHologramItems(nextHidden);
+      setWeaponsUnlocked(true);
+      weaponsUnlockedRef.current = true;
+      everUnlockedArsenalRef.current.weapons = true;
+      dismissedArsenalRef.current.weapons = false;
+      dismissedArsenalRef.current.lastWeaponMode = validFocus;
+      setActiveTab('core');
+      setHologramMode(validFocus);
+      if (!isCameraEnabledRef.current) {
+        setIsCameraAutoInit(true);
+        setIsCameraEnabled(true);
+      }
+      playJarvisActionComplete();
+      return;
+    }
+    if (t === 'close_weapons_arsenal') {
+      dismissedArsenalRef.current.weapons = true;
+      setWeaponsUnlocked(false);
+      weaponsUnlockedRef.current = false;
+      setHologramMode(ironManUnlockedRef.current ? 'arsenal' : 'sphere');
+      playJarvisActionComplete();
+      return;
+    }
+    if (t === 'remove_hologram_item') {
+      removeHologramItemByMode(act.payload?.item || 'current');
+      return;
+    }
+    if (t === 'restore_dismissed_items') {
+      restoreAllHologramItems();
+      return;
+    }
+    if (t === 'computer_control') {
+      void runComputerControlAction(
+        (act.payload || { action: 'system_info' }) as ComputerControlPayload
+      );
+      return;
+    }
+    if (t === 'open_pc_bridge') {
+      setIsPcBridgeOpen(true);
+      playJarvisActionComplete();
+      return;
+    }
     if (t === 'open_learning') { setActiveTab('learning'); return; }
     handleTriggerAction(act);
   };
@@ -4040,8 +5988,6 @@ export default function App() {
         const data = await res.json();
         const triagedMap = new Map((data.triaged || []).map((t: any) => [t.id, t]));
 
-        const anyDiscordAlarm = (data.triaged || []).some((t: any) => t.discordAlertSent);
-
         setEmails((prev) =>
           prev.map((e) => {
             const triageInfo: any = triagedMap.get(e.id);
@@ -4066,15 +6012,6 @@ export default function App() {
         );
 
         playJarvisActionComplete();
-        if (anyDiscordAlarm) {
-          voice.speakText(
-            'Wichtige E-Mail erkannt: Ich habe sofort einen Alarm an den Discord-Kanal gesendet.'
-          );
-        } else {
-          voice.speakText(
-            'Die E-Mail-Auswertung ist fertig. Prioritäten stehen und Entwürfe liegen bereit.'
-          );
-        }
       }
     } catch (err) {
       console.warn('Triage failed:', err);
@@ -4142,7 +6079,7 @@ export default function App() {
   };
 
   // Tasks & Email actions
-  const handleAddTask = async (title: string, opts?: { notes?: string; due?: string }) => {
+  const handleAddTask = async (title: string, opts?: { notes?: string; due?: string }): Promise<boolean> => {
     try {
       const newTask = await createGoogleTask({
         title,
@@ -4153,22 +6090,35 @@ export default function App() {
       addActionLog('task_created', `Aufgabe erstellt: "${title}"`);
       setActionLogs(loadActionLogs());
       playJarvisActionComplete();
-    } catch (err) {
+      showAppToast(`Aufgabe „${title}“ gespeichert.`, 'success');
+      return true;
+    } catch (err: any) {
       console.error(err);
+      showAppToast(err?.message || 'Aufgabe konnte nicht gespeichert werden.', 'error');
+      return false;
     }
   };
 
   const handleMarkEmailRead = async (emailId: string) => {
-    await markEmailAsRead(emailId);
-    setEmails((prev) => prev.map((e) => (e.id === emailId ? { ...e, isUnread: false } : e)));
+    try {
+      await markEmailAsRead(emailId);
+      setEmails((prev) => prev.map((e) => (e.id === emailId ? { ...e, isUnread: false } : e)));
+    } catch (err: any) {
+      showAppToast(err?.message || 'E-Mail konnte nicht als gelesen markiert werden.', 'error');
+    }
   };
 
   const handleArchiveEmail = async (emailId: string) => {
-    await archiveEmail(emailId);
-    setEmails((prev) => prev.filter((e) => e.id !== emailId));
-    addActionLog('email_triaged', 'E-Mail archiviert');
-    setActionLogs(loadActionLogs());
-    playJarvisActionComplete();
+    try {
+      await archiveEmail(emailId);
+      setEmails((prev) => prev.filter((e) => e.id !== emailId));
+      addActionLog('email_triaged', 'E-Mail archiviert');
+      setActionLogs(loadActionLogs());
+      playJarvisActionComplete();
+      showAppToast('E-Mail archiviert.', 'success');
+    } catch (err: any) {
+      showAppToast(err?.message || 'E-Mail konnte nicht archiviert werden.', 'error');
+    }
   };
 
   const handleToggleTask = async (id: string, currentStatus: 'needsAction' | 'completed') => {
@@ -4178,12 +6128,13 @@ export default function App() {
     );
     try {
       await toggleGoogleTaskStatus(id, newStatus);
-    } catch (err) {
+    } catch (err: any) {
       console.error('Toggle task error:', err);
       // Rollback optimistic update on failure
       setTasks((prev) =>
         prev.map((t) => (t.id === id ? { ...t, status: currentStatus } : t))
       );
+      showAppToast(err?.message || 'Aufgabenstatus konnte nicht geändert werden.', 'error');
     }
   };
 
@@ -4195,34 +6146,47 @@ export default function App() {
       addActionLog('task_created', 'Aufgabe gelöscht');
       setActionLogs(loadActionLogs());
       playJarvisActionComplete();
-    } catch (err) {
+      showAppToast('Aufgabe gelöscht.', 'info');
+    } catch (err: any) {
       console.error('Delete task error:', err);
       setTasks(previousTasks);
+      showAppToast(err?.message || 'Aufgabe konnte nicht gelöscht werden.', 'error');
     }
   };
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col font-sans selection:bg-cyan-500 selection:text-slate-950">
-      {/* Top-Left Minimal 3-Line Menu Trigger */}
-      <HeaderNav onOpenDrawer={() => setIsDrawerOpen(true)} />
+      {/* Top-Left Minimal 3-Line Menu Trigger & Quick New Chat */}
+      <HeaderNav onOpenDrawer={() => setIsDrawerOpen(true)} onNewChat={handleNewChat} />
 
-      {/* Corner 3-Line Menu Drawer: Camera Toggle, Account & Chat History */}
+      {/* Corner 3-Line Menu Drawer: Workspace Switcher, Camera Toggle, Account & Chat History */}
       <ChatHistoryDrawer
         isOpen={isDrawerOpen}
         onClose={() => setIsDrawerOpen(false)}
         user={user}
         chats={chatSessions}
         activeChatId={activeChatId}
+        activeTab={activeTab}
+        onSelectTab={(tab) => setActiveTab(tab)}
+        unreadEmailsCount={emails.filter((e) => e.isUnread).length}
+        openTasksCount={tasks.filter((t) => t.status !== 'completed').length}
+        eventsCount={calendarEvents.length}
         isLoadingChats={isLoadingChats}
         isLoggingIn={isLoggingIn}
         isCameraEnabled={isCameraEnabled}
         onToggleCamera={(next) => {
-          setIsCameraAutoInit(false);
           const resolved = typeof next === 'boolean' ? next : !isCameraEnabledRef.current;
-          setIsCameraEnabled(resolved);
-          liveVoiceCameraSyncRef.current(resolved);
+          if (resolved) {
+            void requestCameraPermission();
+          } else {
+            setIsCameraAutoInit(false);
+            setIsCameraEnabled(false);
+            liveVoiceCameraSyncRef.current(false);
+          }
         }}
         isScreenShared={isScreenShared}
+        isScreenShareStarting={isScreenShareStarting}
+        screenShareError={screenShareError}
         onToggleScreenShare={toggleScreenShare}
         isAlwaysListening={voice.isAlwaysListening}
         isSpeaking={voice.isSpeaking}
@@ -4231,9 +6195,12 @@ export default function App() {
         onSelectChat={handleSelectChat}
         onNewChat={handleNewChat}
         onDeleteChat={handleDeleteChat}
+        onDeleteAllChats={handleDeleteAllChats}
         isLiveVoiceActive={liveVoice.isActive}
         onToggleLiveVoice={toggleLiveVoiceCoordinated}
         onOpenBlueprints={() => setIsBlueprintStudioOpen(true)}
+        isPcBridgeConnected={isPcBridgeConnected}
+        onOpenPcBridge={() => setIsPcBridgeOpen(true)}
         onOpenLearning={() => {
           setLearningInitialTab('personality');
           setActiveTab('learning');
@@ -4244,7 +6211,7 @@ export default function App() {
 
       {/* Main Layout: Pure Core View or Sub-Hub */}
       {activeTab === 'core' ? (
-        <main className="w-full h-screen flex items-center justify-center overflow-hidden">
+        <main className="relative w-full h-screen flex items-center justify-center overflow-hidden">
           <ArcReactorCore
             isListening={liveVoice.isActive ? !liveVoice.isMicMuted && !liveVoice.isAiSpeaking : voice.isListening}
             isAlwaysListening={liveVoice.isActive || voice.isAlwaysListening}
@@ -4268,6 +6235,20 @@ export default function App() {
             onStopFallbackRecording={voice.stopFallbackRecording}
             isCameraEnabled={isCameraEnabled}
             isCameraAutoInit={isCameraAutoInit}
+            cameraPermissionState={cameraPermissionState}
+            isCameraRequesting={isCameraRequesting}
+            cameraErrorExternal={cameraErrorMessage}
+            onDismissCameraError={() => setCameraErrorMessage(null)}
+            onRequestCameraPermission={requestCameraPermission}
+            onToggleCamera={() => {
+              if (isCameraEnabledRef.current) {
+                setIsCameraAutoInit(false);
+                setIsCameraEnabled(false);
+                liveVoiceCameraSyncRef.current(false);
+              } else {
+                void requestCameraPermission();
+              }
+            }}
             onCameraAutoFailed={handleCameraAutoFailed}
             onRegisterFrameCapture={registerCameraFrameCapture}
             spreadGestureOptions={CAMERA_SPREAD_GESTURE_OPTIONS}
@@ -4277,62 +6258,434 @@ export default function App() {
             isLiveVoiceActive={liveVoice.isActive}
             onEndLiveVoice={stopLiveVoiceCoordinated}
             isScreenShared={isScreenShared}
+            isScreenShareStarting={isScreenShareStarting}
+            screenShareError={screenShareError}
+            onDismissScreenShareError={() => setScreenShareError(null)}
             onToggleScreenShare={toggleScreenShare}
+            isPcBridgeConnected={isPcBridgeConnected}
+            onOpenPcBridge={() => setIsPcBridgeOpen(true)}
             hologramMode={hologramMode}
-            onHologramModeChange={setHologramMode}
+            onHologramModeChange={(next) => {
+              const isWeaponMode = WEAPONS_WORKBENCH_SEQUENCE.includes(next);
+              const isIronManMode = IRONMAN_WORKBENCH_SEQUENCE.includes(next);
+              if (next !== 'sphere') {
+                if (isWeaponMode && !weaponsUnlockedRef.current) return;
+                if (isIronManMode && !ironManUnlockedRef.current) return;
+              }
+              if (isWeaponMode) dismissedArsenalRef.current.lastWeaponMode = next;
+              if (isIronManMode) dismissedArsenalRef.current.lastIronManMode = next;
+              setHologramMode(next);
+            }}
+            ironManUnlocked={ironManUnlocked}
+            onCloseIronMan={() => {
+              dismissedArsenalRef.current.ironMan = true;
+              setIronManUnlocked(false);
+              ironManUnlockedRef.current = false;
+              setHologramMode(weaponsUnlockedRef.current ? 'weapons' : 'sphere');
+            }}
+            weaponsUnlocked={weaponsUnlocked}
+            onDismissWeapons={() => {
+              dismissedArsenalRef.current.weapons = true;
+              setWeaponsUnlocked(false);
+              weaponsUnlockedRef.current = false;
+              setHologramMode(ironManUnlockedRef.current ? 'arsenal' : 'sphere');
+              playJarvisActionComplete();
+            }}
+            hiddenHologramItems={hiddenHologramItems}
+            onGrabbedWeaponChange={(mode) => {
+              grabbedWeaponRef.current = mode;
+            }}
+            onRemoveHologramItem={(mode) => {
+              removeHologramItemByMode(mode);
+            }}
           />
+
+          {/* Compact Floating Music Control on Core View when playing */}
+          {currentTrack && (
+            <div
+              className="fixed top-3 left-1/2 -translate-x-1/2 z-30 hidden md:flex items-center gap-2 px-3 py-1.5 rounded-xl bg-[#030712]/94 border border-slate-800 text-xs shadow-[0_8px_24px_rgba(2,6,23,0.75)]"
+              onPointerDown={(e) => e.stopPropagation()}
+            >
+              <button
+                type="button"
+                onClick={() => setActiveTab('music')}
+                className="text-slate-200 hover:text-cyan-300 truncate max-w-[200px] text-left cursor-pointer"
+                title={`${currentTrack.title} — ${currentTrack.artist}`}
+              >
+                {currentTrack.title}
+              </button>
+              <button
+                type="button"
+                onClick={handleTogglePlayPauseMusic}
+                className="p-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-cyan-300 cursor-pointer shrink-0"
+                title={isPlayingMusic ? 'Pause' : 'Abspielen'}
+              >
+                {isPlayingMusic ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+              </button>
+              {musicQueue.length > 0 && (
+                <button
+                  type="button"
+                  onClick={handlePlayNextFromQueue}
+                  className="p-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer shrink-0"
+                  title="Nächster Titel"
+                >
+                  <SkipForward className="w-3.5 h-3.5" />
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={handleStopAndCloseMusic}
+                className="p-1 rounded-lg text-slate-400 hover:text-rose-300 cursor-pointer shrink-0"
+                title="Wiedergabe beenden"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
+          {/* Bottom Command Bar & Collapsible Chat Feed (yields neatly above workbench dock when active) */}
+          <div
+            className={`fixed left-1/2 -translate-x-1/2 z-25 w-full max-w-2xl px-3 sm:px-4 pointer-events-none transition-all duration-200 ${
+              ironManUnlocked || weaponsUnlocked ? 'bottom-[4.5rem]' : 'bottom-4'
+            }`}
+            onPointerDown={(e) => e.stopPropagation()}
+            onTouchStart={(e) => e.stopPropagation()}
+          >
+            {isCoreFeedOpen && (
+              <div className="mb-2.5 pointer-events-auto rounded-2xl bg-[#030712]/95 border border-blue-500/25 shadow-[0_18px_50px_rgba(2,6,23,0.92)] overflow-hidden">
+                <div className="px-3.5 py-2 border-b border-white/10 flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
+                    <MessageSquare className="w-3.5 h-3.5 text-cyan-400" />
+                    <span>Unterhaltung</span>
+                    <span className="text-slate-500 font-mono tabular-nums">({messages.length})</span>
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setIsDrawerOpen(true)}
+                      className="px-2 py-1 rounded-lg text-[11px] text-slate-300 hover:text-white hover:bg-slate-800/80 transition cursor-pointer whitespace-nowrap"
+                    >
+                      Bereiche &amp; Verlauf
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setIsCoreFeedOpen(false)}
+                      className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition cursor-pointer"
+                      aria-label="Chat-Fenster einklappen"
+                    >
+                      <ChevronDown className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+
+                <div className="max-h-[42vh] overflow-y-auto p-3 space-y-2.5 select-text">
+                  {messages.slice(-20).map((msg) => (
+                    <div
+                      key={msg.id}
+                      className={`flex flex-col ${msg.sender === 'user' ? 'items-end' : 'items-start'}`}
+                    >
+                      <div
+                        className={`max-w-[88%] rounded-xl px-3 py-2 text-xs leading-relaxed whitespace-pre-wrap ${
+                          msg.sender === 'user'
+                            ? 'bg-blue-600/25 border border-blue-400/35 text-slate-100'
+                            : 'bg-slate-900/90 border border-white/10 text-slate-200'
+                        }`}
+                      >
+                        {msg.text}
+
+                        {msg.actions && msg.actions.length > 0 && (
+                          <div className="flex flex-wrap gap-1.5 mt-2 pt-2 border-t border-white/10">
+                            {msg.actions.map((act, idx) => (
+                                <button
+                                  key={idx}
+                                  type="button"
+                                  onClick={() => handleTriggerAction(act)}
+                                  className="px-2.5 py-1 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/35 border border-cyan-400/45 text-cyan-200 text-[11px] font-medium transition cursor-pointer whitespace-nowrap"
+                                >
+                                {act.title || act.type}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+
+                        {msg.sources && msg.sources.length > 0 && (
+                          <div className="flex flex-wrap gap-1.5 mt-2 pt-2 border-t border-white/10">
+                            {msg.sources.map((src, sIdx) => (
+                              <a
+                                key={sIdx}
+                                href={src.uri}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-950/80 border border-slate-800 text-[11px] text-cyan-300 hover:text-cyan-200 transition"
+                              >
+                                <ExternalLink className="w-3 h-3 shrink-0" />
+                                <span className="truncate max-w-[180px]">{src.title}</span>
+                              </a>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                  {voice.isThinking && (
+                    <div className="flex items-center gap-2 text-xs text-cyan-300 px-2 py-1">
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      <span>J.A.R.V.I.S. denkt nach...</span>
+                    </div>
+                  )}
+                  <div ref={coreFeedEndRef} />
+                </div>
+              </div>
+            )}
+
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const q = coreChatInput.trim();
+                if (!q) return;
+                setCoreChatInput('');
+                setIsCoreFeedOpen(true);
+                void processUserQuery(q);
+              }}
+              className="pointer-events-auto flex items-center gap-1.5 p-1.5 rounded-2xl bg-[#030712]/94 border border-blue-500/25 focus-within:border-cyan-400/70 shadow-[0_12px_36px_rgba(2,6,23,0.88)] transition"
+            >
+              <button
+                type="button"
+                onClick={() => setIsCoreFeedOpen((prev) => !prev)}
+                className={`h-9 px-2.5 rounded-xl border text-xs font-medium flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap shrink-0 ${
+                  isCoreFeedOpen
+                    ? 'bg-cyan-400/20 border-cyan-400/55 text-cyan-200'
+                    : 'bg-slate-900/90 hover:bg-slate-800 border-white/10 text-slate-300 hover:text-white'
+                }`}
+                title={isCoreFeedOpen ? 'Chat ausblenden' : 'Chat einblenden'}
+              >
+                <MessageSquare className="w-3.5 h-3.5 text-cyan-400" />
+                <span className="hidden sm:inline">Chat</span>
+                <span className="font-mono text-[11px] tabular-nums text-slate-400">
+                  {messages.length}
+                </span>
+                {isCoreFeedOpen ? (
+                  <ChevronDown className="w-3 h-3 opacity-75" />
+                ) : (
+                  <ChevronUp className="w-3 h-3 opacity-75" />
+                )}
+              </button>
+
+              <input
+                type="text"
+                value={coreChatInput}
+                onChange={(e) => setCoreChatInput(e.target.value)}
+                placeholder="Befehl oder Nachricht (z. B. E-Mail, Termin, Website, App öffnen)..."
+                aria-label="Befehl oder Nachricht an J.A.R.V.I.S."
+                className="flex-1 min-w-0 px-2.5 py-2 bg-transparent text-xs sm:text-sm text-white placeholder-slate-500 focus:outline-none"
+              />
+
+              <button
+                type="button"
+                onClick={() => {
+                  if (liveVoice.isActive) {
+                    liveVoice.toggleMicMute();
+                  } else if (voice.isListening) {
+                    voice.stopListening();
+                  } else {
+                    voice.startListeningOnce();
+                  }
+                }}
+                className={`w-9 h-9 rounded-xl border flex items-center justify-center transition cursor-pointer shrink-0 ${
+                  (liveVoice.isActive && !liveVoice.isMicMuted) || voice.isListening
+                    ? 'bg-cyan-500/25 border-cyan-400/60 text-cyan-200'
+                    : 'bg-slate-900/90 hover:bg-slate-800 border-white/10 text-slate-300 hover:text-white'
+                }`}
+                title="Spracheingabe starten oder stoppen"
+                aria-label="Spracheingabe"
+              >
+                {(liveVoice.isActive && liveVoice.isMicMuted) || !((liveVoice.isActive && !liveVoice.isMicMuted) || voice.isListening) ? (
+                  <MicOff className="w-4 h-4 text-slate-400" />
+                ) : (
+                  <Mic className="w-4 h-4 text-cyan-300" />
+                )}
+              </button>
+
+              <button
+                type="submit"
+                disabled={!coreChatInput.trim()}
+                className="h-9 px-3 rounded-xl bg-cyan-400 hover:bg-cyan-300 disabled:bg-slate-800 disabled:text-slate-500 text-slate-950 text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap shrink-0"
+                aria-label="Nachricht senden"
+              >
+                <Send className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Senden</span>
+              </button>
+            </form>
+          </div>
         </main>
       ) : (
         <main className="flex-1 max-w-6xl w-full mx-auto px-4 pt-14 pb-6 sm:px-5">
-          <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-            <button
-              type="button"
-              onClick={() => setActiveTab('core')}
-              className="flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-semibold bg-slate-900 hover:bg-slate-800 text-cyan-300 border border-slate-800 transition cursor-pointer whitespace-nowrap shrink-0"
-            >
-              <ArrowLeft className="w-3.5 h-3.5" />
-              <span>Zurück</span>
-            </button>
+          {/* Unified Hub Header & Single-Line Navigation Strip */}
+          <div className="space-y-2.5 mb-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => setActiveTab('core')}
+                className="flex items-center gap-2 px-3.5 py-1.5 rounded-xl text-xs font-semibold bg-slate-900 hover:bg-slate-800 text-cyan-300 border border-slate-800 transition cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                <span>Zurück zur Sphäre</span>
+              </button>
 
-            {activeTab !== 'music' && currentTrack && (
-              <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-900/90 border border-slate-800 text-xs max-w-full">
+              <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => setActiveTab('music')}
-                  className="text-slate-200 hover:text-cyan-300 truncate max-w-[200px] sm:max-w-[260px] text-left cursor-pointer"
-                  title={`${currentTrack.title} — ${currentTrack.artist}`}
+                  onClick={toggleScreenShare}
+                  aria-busy={isScreenShareStarting}
+                  className={`px-3 py-1.5 rounded-xl border text-xs font-medium flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap shrink-0 ${
+                    isScreenShared
+                      ? 'bg-sky-600/30 border-sky-400/70 text-sky-100 hover:bg-rose-950/80 hover:border-rose-400/60'
+                      : 'bg-slate-900 hover:bg-slate-800 border-sky-500/35 text-slate-100 hover:text-white'
+                  }`}
                 >
-                  {currentTrack.title}
+                  {isScreenShareStarting ? (
+                    <Loader2 className="w-3.5 h-3.5 text-sky-300 animate-spin" />
+                  ) : isScreenShared ? (
+                    <Monitor className="w-3.5 h-3.5 text-sky-300" />
+                  ) : (
+                    <MonitorOff className="w-3.5 h-3.5 text-sky-300" />
+                  )}
+                  <span>
+                    {isScreenShareStarting
+                      ? 'Wähle Fenster...'
+                      : isScreenShared
+                        ? 'Bildschirm aktiv'
+                        : 'Bildschirm teilen'}
+                  </span>
                 </button>
-                <button
-                  type="button"
-                  onClick={handleTogglePlayPauseMusic}
-                  className="p-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-cyan-300 cursor-pointer shrink-0"
-                  title={isPlayingMusic ? 'Pause' : 'Abspielen'}
-                >
-                  {isPlayingMusic ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
-                </button>
-                {musicQueue.length > 0 && (
+
+                {activeTab !== 'music' && currentTrack && (
+                  <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-900/90 border border-slate-800 text-xs max-w-full">
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('music')}
+                      className="text-slate-200 hover:text-cyan-300 truncate max-w-[200px] sm:max-w-[260px] text-left cursor-pointer"
+                      title={`${currentTrack.title} — ${currentTrack.artist}`}
+                    >
+                      {currentTrack.title}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleTogglePlayPauseMusic}
+                      className="p-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-cyan-300 cursor-pointer shrink-0"
+                      title={isPlayingMusic ? 'Pause' : 'Abspielen'}
+                    >
+                      {isPlayingMusic ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+                    </button>
+                    {musicQueue.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={handlePlayNextFromQueue}
+                        className="p-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer shrink-0"
+                        title="Nächster Titel aus Warteschlange"
+                      >
+                        <SkipForward className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={handleStopAndCloseMusic}
+                      className="p-1 rounded-lg text-slate-400 hover:text-rose-300 cursor-pointer shrink-0"
+                      title="Wiedergabe beenden"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <nav
+              aria-label="Workspace-Bereiche"
+              className="flex items-center gap-1 border-b border-slate-800/90 overflow-x-auto no-scrollbar pb-px"
+            >
+              {(
+                [
+                  { id: 'briefing', label: 'Briefing', icon: Compass },
+                  {
+                    id: 'emails',
+                    label: emails.some((e) => e.isUnread)
+                      ? `E-Mails (${emails.filter((e) => e.isUnread).length})`
+                      : 'E-Mails',
+                    icon: Mail,
+                  },
+                  { id: 'calendar', label: 'Kalender', icon: Calendar },
+                  {
+                    id: 'tasks',
+                    label: tasks.some((t) => t.status !== 'completed')
+                      ? `Aufgaben (${tasks.filter((t) => t.status !== 'completed').length})`
+                      : 'Aufgaben',
+                    icon: CheckSquare,
+                  },
+                  { id: 'chat', label: 'Google Chat', icon: MessagesSquare },
+                  { id: 'music', label: 'Musik', icon: Music },
+                  { id: 'voice', label: 'Sprache', icon: PhoneCall },
+                  { id: 'android', label: 'Android', icon: Smartphone },
+                  { id: 'learning', label: 'Einstellungen', icon: SlidersHorizontal },
+                ] as const
+              ).map((tab) => {
+                const Icon = tab.icon;
+                const isActive = activeTab === tab.id;
+                return (
                   <button
+                    key={tab.id}
                     type="button"
-                    onClick={handlePlayNextFromQueue}
-                    className="p-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer shrink-0"
-                    title="Nächster Titel aus Warteschlange"
+                    onClick={() => setActiveTab(tab.id)}
+                    className={`px-3 py-2 text-xs font-medium border-b-2 flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap shrink-0 tabular-nums ${
+                      isActive
+                        ? 'border-cyan-400 text-cyan-300 font-semibold'
+                        : 'border-transparent text-slate-400 hover:text-slate-100'
+                    }`}
                   >
-                    <SkipForward className="w-3.5 h-3.5" />
+                    <Icon className={`w-3.5 h-3.5 shrink-0 ${isActive ? 'text-cyan-300' : 'text-slate-500'}`} />
+                    <span>{tab.label}</span>
                   </button>
+                );
+              })}
+            </nav>
+          </div>
+
+          {screenShareError && (
+            <div className="mb-3 p-3 rounded-xl bg-[#071127]/95 border border-sky-400/45 text-slate-100 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+              <div className="flex items-start gap-2 min-w-0">
+                <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                <span className="leading-snug text-slate-200">{screenShareError.message}</span>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {screenShareError.isIframeBlocked && typeof window !== 'undefined' && (
+                  <a
+                    href={window.location.href}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="px-2.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-semibold text-xs flex items-center gap-1 transition cursor-pointer whitespace-nowrap"
+                  >
+                    <ExternalLink className="w-3 h-3" />
+                    <span>Im neuen Tab öffnen</span>
+                  </a>
                 )}
                 <button
                   type="button"
-                  onClick={handleStopAndCloseMusic}
-                  className="p-1 rounded-lg text-slate-400 hover:text-rose-300 cursor-pointer shrink-0"
-                  title="Wiedergabe beenden"
+                  onClick={toggleScreenShare}
+                  className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-white/15 text-slate-100 font-medium text-xs transition cursor-pointer whitespace-nowrap"
+                >
+                  Erneut
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setScreenShareError(null)}
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition cursor-pointer"
+                  aria-label="Hinweis schließen"
                 >
                   <X className="w-3.5 h-3.5" />
                 </button>
               </div>
-            )}
-          </div>
+            </div>
+          )}
 
         {activeTab === 'briefing' && (
           <BriefingResearchHub
@@ -4364,8 +6717,9 @@ export default function App() {
         {activeTab === 'emails' && (
           <AutonomousEmailHub
             emails={emails}
+            sentEmails={sentEmails}
             isLoading={isLoadingWorkspace}
-            onRefresh={() => loadWorkspaceData(true)}
+            onRefresh={() => loadWorkspaceData(false)}
             onRunTriage={() => handleRunEmailTriage()}
             onRequestSendEmail={(req) => setConfirmationReq(req)}
             onRequestCreateMeeting={(req) => setConfirmationReq(req)}
@@ -4373,6 +6727,8 @@ export default function App() {
             isWorkspaceConnected={hasWorkspaceToken}
             onConnectGoogle={handleLogin}
             userMd={userMd}
+            senderName={user?.displayName || ''}
+            senderEmail={user?.email || ''}
             onOpenUserMdSettings={() => {
               setLearningInitialTab('skills');
               setActiveTab('learning');
@@ -4381,6 +6737,7 @@ export default function App() {
               addActionLog('email_sent', `Kundenanfrage / E-Mail-Antwort bestätigt und gesendet (${emailId})`);
               setActionLogs(loadActionLogs());
             }}
+            onEmailSent={refreshSentEmailsQuietly}
             onMarkAsRead={handleMarkEmailRead}
             onArchiveEmail={handleArchiveEmail}
           />
@@ -4503,11 +6860,14 @@ export default function App() {
             onInterruptOutput={liveVoice.interruptOutput}
             onToggleCameraShare={() => {
               if (!liveVoice.isCameraShared && !isCameraEnabled) {
-                setIsCameraAutoInit(false);
-                setIsCameraEnabled(true);
+                void requestCameraPermission().then((granted) => {
+                  if (granted) liveVoice.toggleCameraShared();
+                });
+                return;
               }
               liveVoice.toggleCameraShared();
             }}
+            onRequestCameraPermission={requestCameraPermission}
             onSendTextTurn={liveVoice.sendTextTurn}
             onClearTranscript={liveVoice.clearTranscript}
             onOpenSphere={() => setActiveTab('core')}
@@ -4548,25 +6908,65 @@ export default function App() {
         request={confirmationReq}
         onClose={() => setConfirmationReq(null)}
         isProcessing={isConfirmingAction}
+        isWorkspaceConnected={hasWorkspaceToken}
+        suggestedContacts={extractRecentContacts([...emails, ...sentEmails], user?.email)}
+        senderName={user?.displayName || ''}
+        senderEmail={user?.email || ''}
+        formality={personality.formality}
+        onConnectGoogle={handleLogin}
       />
 
-      {/* Bottom Persistent Website Corner Dock */}
-      {!studioWebsite && (
-        <WebsiteCornerDock
-          website={activeWebsite}
-          historyVersions={websiteVersions}
-          isBuilding={isBuildingWebsite}
-          buildBytes={websiteBuildBytes}
-          buildPercent={websiteBuildPercent}
-          buildError={websiteBuildError}
-          popNonce={dockPopNonce}
-          isMinimized={isCornerDockMinimized}
-          onToggleMinimize={setIsCornerDockMinimized}
-          onExpandStudio={(site) => setStudioWebsite(site)}
-          onSelectVersion={(site) => setActiveWebsite(site)}
-          onDismissError={() => setWebsiteBuildError(null)}
-        />
-      )}
+      <ProactiveAlertToast
+        alert={activeProactiveAlert}
+        onDismiss={() => setActiveProactiveAlert(null)}
+        onAction={(act) => handleTriggerAction(act)}
+      />
+
+      {/* Top-Right Non-Overlapping Corner Dock Stack (Website + Blueprints) */}
+      <div className="fixed top-14 right-4 z-40 flex flex-col items-end gap-2.5 max-h-[calc(100vh-4.5rem)] overflow-y-auto pointer-events-none max-w-[calc(100vw-2rem)]">
+        {!studioWebsite && (
+          <WebsiteCornerDock
+            website={activeWebsite}
+            historyVersions={websiteVersions}
+            isBuilding={isBuildingWebsite}
+            buildBytes={websiteBuildBytes}
+            buildPercent={websiteBuildPercent}
+            buildError={websiteBuildError}
+            popNonce={dockPopNonce}
+            isMinimized={isCornerDockMinimized}
+            onToggleMinimize={setIsCornerDockMinimized}
+            onExpandStudio={(site) => setStudioWebsite(site)}
+            onSelectVersion={(site) => setActiveWebsite(site)}
+            onDismissError={() => setWebsiteBuildError(null)}
+            onClose={() => {
+              setActiveWebsite(null);
+              setWebsiteBuildError(null);
+            }}
+          />
+        )}
+
+        {!isBlueprintStudioOpen && (
+          <BlueprintCornerDock
+            blueprint={activeBlueprint}
+            historyVersions={blueprintHistory}
+            isBuilding={isBuildingBlueprint}
+            buildPercent={blueprintBuildPercent}
+            buildError={blueprintBuildError}
+            isMinimized={isBlueprintDockMinimized}
+            onToggleMinimize={setIsBlueprintDockMinimized}
+            onExpandStudio={(bp) => {
+              setActiveBlueprint(bp);
+              setIsBlueprintStudioOpen(true);
+            }}
+            onSelectVersion={(bp) => setActiveBlueprint(bp)}
+            onDismissError={() => setBlueprintBuildError(null)}
+            onClose={() => {
+              setActiveBlueprint(null);
+              setBlueprintBuildError(null);
+            }}
+          />
+        )}
+      </div>
 
       {/* Interactive Website Preview & Iteration Studio Modal (when expanded from Corner Dock) */}
       <WebsiteStudioModal
@@ -4579,27 +6979,8 @@ export default function App() {
         }}
         onClose={() => setStudioWebsite(null)}
         onIterateWebsite={(instruction) => generateOrUpdateWebsite(instruction, true, true)}
+        onOrderPlaced={handleAppOrderPlaced}
       />
-
-      {/* Bottom Persistent Technical Blueprint Corner Dock */}
-      {!isBlueprintStudioOpen && (
-        <BlueprintCornerDock
-          blueprint={activeBlueprint}
-          historyVersions={blueprintHistory}
-          isBuilding={isBuildingBlueprint}
-          buildPercent={blueprintBuildPercent}
-          buildError={blueprintBuildError}
-          isMinimized={isBlueprintDockMinimized}
-          hasWebsiteDockBelow={Boolean(activeWebsite || isBuildingWebsite || websiteBuildError)}
-          onToggleMinimize={setIsBlueprintDockMinimized}
-          onExpandStudio={(bp) => {
-            setActiveBlueprint(bp);
-            setIsBlueprintStudioOpen(true);
-          }}
-          onSelectVersion={(bp) => setActiveBlueprint(bp)}
-          onDismissError={() => setBlueprintBuildError(null)}
-        />
-      )}
 
       {/* Detailed Blueprint Image & Step-by-Step Construction Guide Studio Modal */}
       <BlueprintStudioModal
@@ -4618,6 +6999,139 @@ export default function App() {
           generateOrUpdateBlueprint(instruction, true, activeChatIdRef.current)
         }
       />
+      {/* Live Built-in Word / Document Writer (no PC-Brücke needed) */}
+      <LiveDocumentWriter
+        documentState={liveDocument}
+        onClose={() => setLiveDocument(null)}
+        onUpdateText={(nextText) =>
+          setLiveDocument((prev) => (prev ? { ...prev, fullText: nextText } : prev))
+        }
+      />
+
+      {/* Local PC Bridge Pairing & Setup Modal */}
+      <PcBridgeModal
+        isOpen={isPcBridgeOpen}
+        onClose={() => setIsPcBridgeOpen(false)}
+        onStatusChange={setIsPcBridgeConnected}
+      />
+
+      {/* Global Actionable Computer Control HUD Banner (visible across all tabs) */}
+      {computerControlNotice && (
+        <div
+          className={`fixed ${screenShareError ? 'top-32' : 'top-14'} left-1/2 -translate-x-1/2 z-[85] w-full max-w-lg px-4 pointer-events-auto`}
+          onPointerDown={(e) => e.stopPropagation()}
+        >
+          <div className="p-3 rounded-xl bg-[#071127]/95 border border-cyan-400/45 text-slate-100 text-xs shadow-[0_14px_38px_rgba(2,6,23,0.92)] flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+            <div className="flex items-start gap-2 min-w-0">
+              <Laptop className="w-4 h-4 text-cyan-300 shrink-0 mt-0.5" />
+              <span className="leading-snug text-slate-100">{computerControlNotice.message}</span>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0 self-end sm:self-center">
+              {computerControlNotice.actionUrl && (
+                <a
+                  href={computerControlNotice.actionUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={() => setComputerControlNotice(null)}
+                  className="px-2.5 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-semibold text-xs flex items-center gap-1 transition cursor-pointer whitespace-nowrap"
+                >
+                  <ExternalLink className="w-3 h-3" />
+                  <span>{computerControlNotice.actionLabel || 'Öffnen'}</span>
+                </a>
+              )}
+              {computerControlNotice.needsBridgeSetup && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setComputerControlNotice(null);
+                    setIsPcBridgeOpen(true);
+                  }}
+                  className="px-2.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-semibold text-xs flex items-center gap-1 transition cursor-pointer whitespace-nowrap"
+                >
+                  <Laptop className="w-3 h-3" />
+                  <span>PC-Brücke</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setComputerControlNotice(null)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition cursor-pointer"
+                title="Hinweis schließen"
+                aria-label="Hinweis schließen"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Global Bridge-Free Holographic Virtual Mouse Pointer (visible across all tabs & modals) */}
+      {virtualMouseHud.visible && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none fixed z-[90] transition-all duration-150 ease-out"
+          style={{
+            left: `${virtualMouseHud.x}px`,
+            top: `${virtualMouseHud.y}px`,
+          }}
+        >
+          <div
+            className={`-translate-x-1/2 -translate-y-1/2 w-8 h-8 rounded-full border flex items-center justify-center transition-transform ${
+              virtualMouseHud.clicking
+                ? 'scale-75 border-cyan-200 bg-cyan-400/35 shadow-[0_0_20px_rgba(34,211,238,0.9)]'
+                : 'scale-100 border-sky-400/75 bg-sky-500/10 shadow-[0_0_14px_rgba(56,189,248,0.5)]'
+            }`}
+          >
+            <svg
+              viewBox="0 0 24 24"
+              className="w-4 h-4 text-white drop-shadow-[0_1px_3px_rgba(2,6,23,0.95)] translate-x-1.5 translate-y-1.5"
+              fill="currentColor"
+            >
+              <path d="M5 3l14 9-6.2 1.8L10 20z" stroke="#0284c7" strokeWidth="1.4" />
+            </svg>
+          </div>
+          {virtualMouseHud.label && (
+            <div className="ml-4 -mt-1 px-2 py-0.5 rounded bg-[#020817]/95 border border-cyan-400/50 text-[10px] font-medium text-cyan-100 whitespace-nowrap shadow-[0_4px_12px_rgba(2,6,23,0.85)]">
+              {virtualMouseHud.label}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Global Toast Feedback Notification */}
+      {appToast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-4 right-4 z-[95] max-w-sm pointer-events-auto"
+        >
+          <div
+            className={`px-3.5 py-2.5 rounded-xl border text-xs shadow-[0_14px_34px_rgba(2,6,23,0.9)] flex items-center gap-2.5 ${
+              appToast.tone === 'error'
+                ? 'bg-rose-950/95 border-rose-500/50 text-rose-100'
+                : appToast.tone === 'success'
+                  ? 'bg-emerald-950/95 border-emerald-500/45 text-emerald-100'
+                  : 'bg-[#071127]/95 border-cyan-400/45 text-slate-100'
+            }`}
+          >
+            {appToast.tone === 'error' ? (
+              <AlertTriangle className="w-4 h-4 text-rose-300 shrink-0" />
+            ) : (
+              <CheckCircle2 className="w-4 h-4 text-emerald-300 shrink-0" />
+            )}
+            <span className="leading-snug flex-1">{appToast.message}</span>
+            <button
+              type="button"
+              onClick={() => setAppToast(null)}
+              className="p-1 rounded-md text-slate-300 hover:text-white transition cursor-pointer shrink-0"
+              aria-label="Meldung schließen"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

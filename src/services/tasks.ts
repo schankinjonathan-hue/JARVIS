@@ -10,8 +10,13 @@ export interface GoogleTask {
 }
 
 let cachedPrimaryListId: string | null = null;
+let cachedForToken: string | null = null;
 
 async function resolvePrimaryTaskListId(token: string): Promise<string> {
+  if (cachedForToken !== token) {
+    cachedPrimaryListId = null;
+    cachedForToken = token;
+  }
   if (cachedPrimaryListId) return cachedPrimaryListId;
   try {
     const listsRes = await fetch(
@@ -21,6 +26,8 @@ async function resolvePrimaryTaskListId(token: string): Promise<string> {
       }
     );
     if (listsRes.status === 401) {
+      cachedPrimaryListId = null;
+      cachedForToken = null;
       setAccessTokenInMemory(null);
       return '@default';
     }
@@ -45,14 +52,23 @@ export const listGoogleTasks = async (): Promise<GoogleTask[]> => {
   try {
     const primaryListId = await resolvePrimaryTaskListId(token);
 
-    const tasksRes = await fetch(
-      `https://tasks.googleapis.com/tasks/v1/lists/${encodeURIComponent(primaryListId)}/tasks?maxResults=40&showCompleted=true&showHidden=true`,
-      {
-        headers: { Authorization: `Bearer ${token}` },
+    const url = `https://tasks.googleapis.com/tasks/v1/lists/${encodeURIComponent(primaryListId)}/tasks?maxResults=40&showCompleted=true&showHidden=true`;
+    let tasksRes: Response | null = null;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        tasksRes = await fetch(url, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (tasksRes.status < 500 || attempt === 1) break;
+      } catch (err) {
+        if (attempt === 1) throw err;
       }
-    );
+      await new Promise((r) => setTimeout(r, 500));
+    }
+    if (!tasksRes) return [];
     if (tasksRes.status === 401) {
       cachedPrimaryListId = null;
+      cachedForToken = null;
       setAccessTokenInMemory(null);
       return [];
     }

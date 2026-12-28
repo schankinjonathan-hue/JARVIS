@@ -1,7 +1,7 @@
 {
   "name": "J.A.R.V.I.S. Personal AI",
   "description": "Intelligenter Sprachassistent zur autonomen E-Mail- und Kalenderverwaltung mit persönlichem Lernmodus für Vorlieben und Gewohnheiten.",
-  "requestFramePermissions": ["microphone", "camera"],
+  "requestFramePermissions": ["microphone", "camera", "display-capture"],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }
 

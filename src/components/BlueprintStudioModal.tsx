@@ -159,7 +159,7 @@ export const BlueprintStudioModal: React.FC<Props> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/82 backdrop-blur-md p-2 sm:p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/90 p-2 sm:p-4"
       role="dialog"
       aria-modal="true"
       aria-label="Bauplan-Konstruktionsstudio"

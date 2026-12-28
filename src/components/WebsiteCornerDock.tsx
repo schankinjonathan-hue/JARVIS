@@ -1,7 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
-  ChevronDown,
   ChevronUp,
   Download,
   Globe,
@@ -24,6 +23,7 @@ interface Props {
   onExpandStudio: (site: GeneratedWebsite) => void;
   onSelectVersion?: (site: GeneratedWebsite) => void;
   onDismissError?: () => void;
+  onClose?: () => void;
 }
 
 function formatByteSize(bytes: number): string {
@@ -46,6 +46,7 @@ export const WebsiteCornerDock: React.FC<Props> = ({
   onExpandStudio,
   onSelectVersion,
   onDismissError,
+  onClose,
 }) => {
   const [reloadNonce, setReloadNonce] = useState(0);
   const revokeTimerRef = useRef<number | null>(null);
@@ -98,77 +99,64 @@ export const WebsiteCornerDock: React.FC<Props> = ({
 
   if (isMinimized) {
     return (
-      <div className="fixed bottom-4 left-1/2 -translate-x-1/2 sm:left-auto sm:translate-x-0 sm:right-4 z-40 max-w-[calc(100vw-2rem)]">
-        <div className="relative flex items-center gap-2.5 px-3.5 py-2 rounded-xl bg-[#030712]/92 backdrop-blur-2xl border border-blue-500/30 shadow-[0_14px_45px_rgba(2,6,23,0.85),0_0_25px_rgba(29,78,216,0.18)] overflow-hidden">
-          <div className="pointer-events-none absolute top-0 inset-x-4 h-px bg-gradient-to-r from-transparent via-blue-400/70 to-transparent" />
+      <div className="pointer-events-auto max-w-full">
+        <button
+          type="button"
+          onClick={() => {
+            if (!isBuilding && website) {
+              onExpandStudio(website);
+            } else {
+              onToggleMinimize(false);
+            }
+          }}
+          className="relative flex items-center gap-2 px-3 py-1.5 rounded-xl bg-[#030712]/95 hover:bg-slate-900 border border-blue-500/35 hover:border-blue-400/75 shadow-[0_10px_28px_rgba(2,6,23,0.85)] transition cursor-pointer whitespace-nowrap max-w-[200px]"
+          title={
+            isBuilding
+              ? `Website wird erstellt (${safePercent}%)`
+              : buildError && !website
+                ? 'Fehler bei Website-Erstellung anzeigen'
+                : `${website?.title || 'Website'} öffnen`
+          }
+          aria-label={
+            isBuilding
+              ? `Website wird erstellt (${safePercent}%)`
+              : buildError && !website
+                ? 'Fehler bei Website-Erstellung'
+                : `${website?.title || 'Website'} öffnen`
+          }
+        >
           {isBuilding ? (
             <div className="w-3.5 h-3.5 border-2 border-blue-500 border-t-transparent rounded-full animate-spin shrink-0" />
-          ) : buildError ? (
+          ) : buildError && !website ? (
             <AlertTriangle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
           ) : (
             <Globe className="w-3.5 h-3.5 text-blue-400 shrink-0" />
           )}
 
-          <span className="text-xs font-display font-semibold tracking-wide text-slate-100 truncate max-w-[140px] sm:max-w-[180px]">
+          <span className="text-xs font-medium text-slate-100 truncate">
             {isBuilding
               ? website
-                ? 'Aktualisiere...'
-                : 'Erstelle Website...'
-              : buildError
-                ? 'Fehler bei Website'
+                ? 'Update...'
+                : 'Website...'
+              : buildError && !website
+                ? 'Website-Fehler'
                 : website?.title || 'Website'}
           </span>
 
-          {!buildError && (
+          {isBuilding && (
             <span className="text-xs font-mono font-semibold tabular-nums text-blue-300 shrink-0">
               {safePercent}%
             </span>
           )}
-
-          {!isBuilding && website && (
-            <>
-              <span className="text-[11px] font-mono tabular-nums text-slate-400 shrink-0">
-                {sizeLabel}
-              </span>
-              <button
-                type="button"
-                onClick={() => handleDownload(website)}
-                className="p-1.5 rounded-lg bg-slate-900/90 hover:bg-slate-800 border border-white/10 hover:border-blue-500/40 text-slate-300 hover:text-white transition cursor-pointer shrink-0"
-                title="Als HTML herunterladen"
-                aria-label="Als HTML herunterladen"
-              >
-                <Download className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => onExpandStudio(website)}
-                className="p-1.5 rounded-lg bg-slate-900/90 hover:bg-slate-800 border border-white/10 hover:border-blue-500/40 text-slate-300 hover:text-white transition cursor-pointer shrink-0"
-                title="Großansicht & Code öffnen"
-                aria-label="Großansicht öffnen"
-              >
-                <Maximize2 className="w-3.5 h-3.5" />
-              </button>
-            </>
-          )}
-
-          <button
-            type="button"
-            onClick={() => onToggleMinimize(false)}
-            className="p-1.5 rounded-lg bg-slate-900/90 hover:bg-slate-800 border border-white/10 hover:border-blue-500/40 text-blue-300 hover:text-white transition cursor-pointer shrink-0"
-            title="Vorschau einblenden"
-            aria-label="Vorschau einblenden"
-          >
-            <ChevronUp className="w-3.5 h-3.5" />
-          </button>
-        </div>
+        </button>
       </div>
     );
   }
 
   return (
     <aside
-      aria-label="Website-Vorschau unten"
-      className="fixed bottom-4 left-1/2 -translate-x-1/2 sm:left-auto sm:translate-x-0 sm:right-4 z-40 w-[330px] sm:w-[396px] max-w-[calc(100vw-2rem)] rounded-2xl bg-[#030712]/92 backdrop-blur-2xl border border-blue-500/30 shadow-[0_24px_65px_rgba(2,6,23,0.9),0_0_32px_rgba(29,78,216,0.18)] overflow-hidden flex flex-col"
+      aria-label="Website-Vorschau oben rechts"
+      className="pointer-events-auto relative w-[330px] sm:w-[396px] max-w-full rounded-2xl bg-[#030712]/95 border border-blue-500/30 shadow-[0_24px_65px_rgba(2,6,23,0.9),0_0_32px_rgba(29,78,216,0.18)] overflow-hidden flex flex-col"
     >
       {/* Subtle Top Holographic Light Line & Corner Micro-Brackets */}
       <div className="pointer-events-none absolute top-0 inset-x-8 h-px bg-gradient-to-r from-transparent via-blue-400/75 to-transparent" />
@@ -277,15 +265,28 @@ export const WebsiteCornerDock: React.FC<Props> = ({
               <X className="w-3.5 h-3.5" />
             </button>
           ) : (
-            <button
-              type="button"
-              onClick={() => onToggleMinimize(true)}
-              className="p-1.5 rounded-lg bg-slate-900/90 hover:bg-slate-800 border border-white/10 hover:border-blue-500/40 text-slate-300 hover:text-white transition cursor-pointer shrink-0"
-              title="In Ecke einklappen"
-              aria-label="In Ecke einklappen"
-            >
-              <ChevronDown className="w-3.5 h-3.5" />
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={() => onToggleMinimize(true)}
+                className="p-1.5 rounded-lg bg-slate-900/90 hover:bg-slate-800 border border-white/10 hover:border-blue-500/40 text-slate-300 hover:text-white transition cursor-pointer shrink-0"
+                title="Nach oben einklappen"
+                aria-label="Nach oben einklappen"
+              >
+                <ChevronUp className="w-3.5 h-3.5" />
+              </button>
+              {!isBuilding && onClose && (
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="p-1.5 rounded-lg bg-slate-900/90 hover:bg-rose-950/80 border border-white/10 hover:border-rose-500/40 text-slate-400 hover:text-rose-200 transition cursor-pointer shrink-0"
+                  title="Vorschau schließen"
+                  aria-label="Vorschau schließen"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </>
           )}
         </div>
       </div>

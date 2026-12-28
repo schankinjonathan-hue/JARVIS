@@ -12,7 +12,7 @@ import {
   LogIn,
   Search,
 } from 'lucide-react';
-import { CalendarEvent } from '../services/calendar';
+import { CalendarEvent, createCalendarEvent, deleteCalendarEvent } from '../services/calendar';
 import { ConfirmationRequest } from './ConfirmationModal';
 
 export interface DayPlanBlock {
@@ -187,18 +187,19 @@ export const CalendarAgendaHub: React.FC<Props> = ({
         throw new Error(data?.error || 'Termin konnte nicht eindeutig erkannt werden.');
       }
 
+      const pad = (n: number) => String(n).padStart(2, '0');
       const [y, m, d] = String(parsed.date).split('-').map((n: string) => parseInt(n, 10));
       const [sh, sm] = String(parsed.startTime).split(':').map((n: string) => parseInt(n, 10));
       const [eh, em] = String(parsed.endTime).split(':').map((n: string) => parseInt(n, 10));
 
-      const startLocal = new Date(y, (m || 1) - 1, d || 1, sh || 9, sm || 0, 0);
-      const endLocal = new Date(y, (m || 1) - 1, d || 1, eh || 10, em || 0, 0);
-      if (endLocal.getTime() <= startLocal.getTime()) {
-        endLocal.setHours(startLocal.getHours() + 1);
+      const startMinutes = (Number.isFinite(sh) ? sh : 9) * 60 + (Number.isFinite(sm) ? sm : 0);
+      let endMinutes = (Number.isFinite(eh) ? eh : 10) * 60 + (Number.isFinite(em) ? em : 0);
+      if (endMinutes <= startMinutes) {
+        endMinutes = Math.min(23 * 60 + 59, startMinutes + 60);
       }
-
-      const startDateTime = startLocal.toISOString();
-      const endDateTime = endLocal.toISOString();
+      const dateStr = `${y || new Date().getFullYear()}-${pad(m || 1)}-${pad(d || 1)}`;
+      const startDateTime = `${dateStr}T${pad(Math.floor(startMinutes / 60))}:${pad(startMinutes % 60)}:00`;
+      const endDateTime = `${dateStr}T${pad(Math.floor(endMinutes / 60))}:${pad(endMinutes % 60)}:00`;
 
       onRequestCreateEvent({
         type: 'create_event',
@@ -212,7 +213,6 @@ export const CalendarAgendaHub: React.FC<Props> = ({
           ...(parsed.description ? { Notiz: parsed.description } : {}),
         },
         onConfirm: async () => {
-          const { createCalendarEvent } = await import('../services/calendar');
           await createCalendarEvent({
             summary: parsed.summary,
             startDateTime,
@@ -233,20 +233,25 @@ export const CalendarAgendaHub: React.FC<Props> = ({
 
   const handleCreateSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newTitle.trim()) return;
+    if (!newTitle.trim() || !newDate) return;
 
+    const pad = (n: number) => String(n).padStart(2, '0');
     const [y, m, d] = newDate.split('-').map((n) => parseInt(n, 10));
     const [sh, sm] = newStartTime.split(':').map((n) => parseInt(n, 10));
     const [eh, em] = newEndTime.split(':').map((n) => parseInt(n, 10));
 
-    const startLocal = new Date(y, (m || 1) - 1, d || 1, sh || 0, sm || 0, 0);
-    const endLocal = new Date(y, (m || 1) - 1, d || 1, eh || 0, em || 0, 0);
-    if (endLocal.getTime() <= startLocal.getTime()) {
-      endLocal.setDate(endLocal.getDate() + 1);
-    }
+    const startH = Number.isFinite(sh) ? sh : 9;
+    const startM = Number.isFinite(sm) ? sm : 0;
+    const endH = Number.isFinite(eh) ? eh : startH + 1;
+    const endM = Number.isFinite(em) ? em : 0;
 
-    const startDateTime = startLocal.toISOString();
-    const endDateTime = endLocal.toISOString();
+    const startDateTime = `${newDate}T${pad(startH)}:${pad(startM)}:00`;
+    let endDateStr = newDate;
+    if (endH * 60 + endM <= startH * 60 + startM) {
+      const nextDay = new Date(y, (m || 1) - 1, (d || 1) + 1);
+      endDateStr = `${nextDay.getFullYear()}-${pad(nextDay.getMonth() + 1)}-${pad(nextDay.getDate())}`;
+    }
+    const endDateTime = `${endDateStr}T${pad(endH)}:${pad(endM)}:00`;
 
     onRequestCreateEvent({
       type: 'create_event',
@@ -259,7 +264,6 @@ export const CalendarAgendaHub: React.FC<Props> = ({
         Notiz: newDescription || '(Keine)',
       },
       onConfirm: async () => {
-        const { createCalendarEvent } = await import('../services/calendar');
         await createCalendarEvent({
           summary: newTitle,
           startDateTime,
@@ -284,7 +288,6 @@ export const CalendarAgendaHub: React.FC<Props> = ({
         Start: formatDateTime(event.start),
       },
       onConfirm: async () => {
-        const { deleteCalendarEvent } = await import('../services/calendar');
         await deleteCalendarEvent(event.id);
         onRefresh();
       },
@@ -302,9 +305,16 @@ export const CalendarAgendaHub: React.FC<Props> = ({
       })} um ${d.toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' })} Uhr`;
     }
     if (val.date) {
-      const d = new Date(val.date);
-      if (Number.isNaN(d.getTime())) return 'Ganztägig';
-      return `${d.toLocaleDateString('de-DE')} (Ganztägig)`;
+      const [y, m, d] = val.date.slice(0, 10).split('-').map((n) => parseInt(n, 10));
+      if (Number.isFinite(y) && Number.isFinite(m) && Number.isFinite(d)) {
+        const localDate = new Date(y, m - 1, d);
+        return `${localDate.toLocaleDateString('de-DE', {
+          weekday: 'short',
+          day: '2-digit',
+          month: '2-digit',
+        })} (Ganztägig)`;
+      }
+      return 'Ganztägig';
     }
     return 'Unbekannt';
   };
@@ -360,6 +370,20 @@ export const CalendarAgendaHub: React.FC<Props> = ({
           </button>
         </div>
       </div>
+
+      {!isWorkspaceConnected && onConnectGoogle && (
+        <div className="p-3 rounded-xl bg-amber-950/40 border border-amber-500/40 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs text-amber-100">
+          <span>Google Kalender nicht verbunden — Termine können erst nach Anmeldung synchronisiert werden.</span>
+          <button
+            type="button"
+            onClick={onConnectGoogle}
+            className="px-3 py-1.5 rounded-lg bg-cyan-400 hover:bg-cyan-300 text-slate-950 font-semibold inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap shrink-0 self-start sm:self-auto"
+          >
+            <LogIn className="w-3.5 h-3.5" />
+            <span>Mit Google verbinden</span>
+          </button>
+        </div>
+      )}
 
       {/* Optional focus prompt for AI Day Planner + Natural Event Parser */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-2.5">
@@ -526,7 +550,6 @@ export const CalendarAgendaHub: React.FC<Props> = ({
                           Notiz: block.note || '(Keine)',
                         },
                         onConfirm: async () => {
-                          const { createCalendarEvent } = await import('../services/calendar');
                           await createCalendarEvent({
                             summary: block.title,
                             startDateTime: block.startIso,
@@ -637,6 +660,17 @@ export const CalendarAgendaHub: React.FC<Props> = ({
 
       {/* Events Stream */}
       <div className="space-y-2.5 max-h-[calc(100vh-300px)] overflow-y-auto pr-1">
+        {isLoading && events.length === 0 && (
+          <div className="space-y-2.5" aria-label="Lade Kalendertermine">
+            {[0, 1, 2].map((i) => (
+              <div
+                key={i}
+                className="h-16 rounded-xl bg-slate-950/60 border border-slate-800/80 animate-pulse"
+              />
+            ))}
+          </div>
+        )}
+
         {filteredEvents.length === 0 && !isLoading && (
           <div className="p-6 text-center rounded-2xl bg-slate-950/40 border border-slate-800/80 text-slate-400 space-y-2.5">
             <CalendarIcon className="w-7 h-7 text-slate-600 mx-auto" />

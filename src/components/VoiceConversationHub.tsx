@@ -36,6 +36,7 @@ interface Props {
   onToggleMicMute: () => void;
   onInterruptOutput: () => void;
   onToggleCameraShare: () => void;
+  onRequestCameraPermission?: () => Promise<boolean>;
   onSendTextTurn: (text: string) => void;
   onClearTranscript: () => void;
   onOpenSphere: () => void;
@@ -85,6 +86,7 @@ export const VoiceConversationHub: React.FC<Props> = ({
   onToggleMicMute,
   onInterruptOutput,
   onToggleCameraShare,
+  onRequestCameraPermission,
   onSendTextTurn,
   onClearTranscript,
   onOpenSphere,
@@ -284,7 +286,7 @@ export const VoiceConversationHub: React.FC<Props> = ({
             )}
           </div>
 
-          <div className="pt-3 border-t border-slate-800">
+          <div className="pt-3 border-t border-slate-800 space-y-2">
             <button
               type="button"
               onClick={onToggleCameraShare}
@@ -306,6 +308,16 @@ export const VoiceConversationHub: React.FC<Props> = ({
                 {isCameraShared ? (isCameraHardwareEnabled ? 'AKTIV' : 'WARTET') : 'AUS'}
               </span>
             </button>
+            {!isCameraHardwareEnabled && onRequestCameraPermission && (
+              <button
+                type="button"
+                onClick={() => void onRequestCameraPermission()}
+                className="w-full px-3 py-2 rounded-lg border border-cyan-500/40 bg-cyan-950/30 hover:bg-cyan-900/40 text-cyan-200 text-xs font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer"
+              >
+                <Camera className="w-3.5 h-3.5" />
+                <span>Kamera Zugriff erlauben</span>
+              </button>
+            )}
           </div>
 
           <div className="pt-3 border-t border-slate-800">
@@ -447,6 +459,7 @@ export const VoiceConversationHub: React.FC<Props> = ({
           <form onSubmit={handleSubmitText} className="p-3 border-t border-slate-800 flex items-center gap-2">
             <input
               type="text"
+              data-jarvis-command-input="true"
               value={textDraft}
               onChange={(e) => setTextDraft(e.target.value)}
               placeholder="Optional: Stichwort ins laufende Sprachgespräch senden..."

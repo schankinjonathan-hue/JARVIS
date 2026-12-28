@@ -1,13 +1,53 @@
-export type HologramMode = 'sphere' | 'ironman' | 'hand' | 'boots' | 'reactor';
+export type HologramMode =
+  | 'sphere'
+  | 'arsenal'
+  | 'ironman'
+  | 'hand'
+  | 'boots'
+  | 'reactor'
+  | 'weapons'
+  | 'weapon_pistol'
+  | 'weapon_sniper'
+  | 'weapon_bomb'
+  | 'weapon_rifle'
+  | 'weapon_grenade';
 
-export const HOLOGRAM_SEQUENCE: HologramMode[] = ['sphere', 'ironman', 'hand', 'boots', 'reactor'];
+export const IRONMAN_WORKBENCH_SEQUENCE: HologramMode[] = [
+  'arsenal',
+  'ironman',
+  'hand',
+  'boots',
+  'reactor',
+];
+
+export const WEAPONS_WORKBENCH_SEQUENCE: HologramMode[] = [
+  'weapons',
+  'weapon_pistol',
+  'weapon_sniper',
+  'weapon_bomb',
+  'weapon_rifle',
+  'weapon_grenade',
+];
+
+export const HOLOGRAM_SEQUENCE: HologramMode[] = [
+  'sphere',
+  ...IRONMAN_WORKBENCH_SEQUENCE,
+  ...WEAPONS_WORKBENCH_SEQUENCE,
+];
 
 export const HOLOGRAM_LABELS: Record<HologramMode, string> = {
   sphere: 'Sphäre',
-  ironman: 'Mark 85',
-  hand: 'Mark 85 Hand',
-  boots: 'Mark 85 Schuhe',
+  arsenal: 'Alles (Werkbank)',
+  ironman: 'Mark 85 Anzug',
+  hand: 'Repulsor-Hand',
+  boots: 'Flugstiefel',
   reactor: 'Arc Reactor',
+  weapons: 'Alle Handwaffen',
+  weapon_pistol: 'Pistole',
+  weapon_sniper: 'Sniper',
+  weapon_bomb: 'Bombe',
+  weapon_rifle: 'Sturmgewehr',
+  weapon_grenade: 'Granate',
 };
 
 export type HologramAccent = 'primary' | 'gold' | 'reactor' | 'thruster';
@@ -904,6 +944,13 @@ export function getHologramModelData(mode: HologramMode): HologramModelData {
         MODEL_CACHE[mode] = buildBootsModel();
         break;
       case 'reactor':
+      case 'arsenal':
+      case 'weapons':
+      case 'weapon_pistol':
+      case 'weapon_sniper':
+      case 'weapon_bomb':
+      case 'weapon_rifle':
+      case 'weapon_grenade':
       case 'sphere':
       default:
         MODEL_CACHE[mode] = buildSphereModel();

@@ -1,15 +1,41 @@
 import * as THREE from 'three';
 import type { Mark85PbrTextureSet } from './mark85Textures';
 
+export type Mark85ArmorFinishMode = 'reference' | 'yellow' | 'holo';
+export type Mark85ArmorRole = 'red' | 'gold' | 'gunmetal' | 'silver' | 'core' | 'eye';
+
+export interface Mark85FinishMaterialSet {
+  red: THREE.MeshPhysicalMaterial;
+  gold: THREE.MeshPhysicalMaterial;
+  gunmetal: THREE.MeshPhysicalMaterial;
+  silver: THREE.MeshPhysicalMaterial;
+  core: THREE.MeshStandardMaterial;
+  eye: THREE.MeshStandardMaterial;
+  yellowBody: THREE.MeshPhysicalMaterial;
+  yellowCrease: THREE.MeshPhysicalMaterial;
+  yellowCore: THREE.MeshStandardMaterial;
+  dispose: () => void;
+}
+
+export interface ExplodePartEntry {
+  obj: THREE.Object3D;
+  basePos: THREE.Vector3;
+  offset: THREE.Vector3;
+}
+
 export interface Mark85HoloPalette {
-  primaryHolo: THREE.MeshPhysicalMaterial;
-  detailHolo: THREE.MeshPhysicalMaterial;
-  chromeHolo: THREE.MeshPhysicalMaterial;
-  innerHolo: THREE.MeshPhysicalMaterial;
-  coilHolo: THREE.MeshPhysicalMaterial;
-  reactorCore: THREE.MeshStandardMaterial;
+  primaryHolo: THREE.ShaderMaterial;
+  detailHolo: THREE.ShaderMaterial;
+  chromeHolo: THREE.ShaderMaterial;
+  innerHolo: THREE.ShaderMaterial;
+  coilHolo: THREE.ShaderMaterial;
+  reactorCore: THREE.ShaderMaterial;
   thrusterPlume: THREE.ShaderMaterial;
   innerPlume: THREE.ShaderMaterial;
+  edgePrimaryMat: THREE.LineBasicMaterial;
+  edgeDetailMat: THREE.LineBasicMaterial;
+  edgeInnerMat: THREE.LineBasicMaterial;
+  edgeCoreMat: THREE.LineBasicMaterial;
   glowSpriteMat: THREE.SpriteMaterial | null;
   shaderMaterials: THREE.ShaderMaterial[];
   pbrUniforms: Array<{
@@ -23,7 +49,66 @@ export interface Mark85AnimatedHandles {
   thrusterPlumes: THREE.Object3D[];
   holoReticles: THREE.Object3D[];
   wingBlades: THREE.Object3D[];
+  explodeParts?: ExplodePartEntry[];
 }
+
+const HOLO_SHELL_VERTEX_SHADER = /* glsl */ `
+  varying vec3 vWorldPos;
+  varying vec3 vViewNormal;
+  varying vec3 vViewPos;
+
+  void main() {
+    vec4 worldPos = modelMatrix * vec4(position, 1.0);
+    vec4 mvPos = viewMatrix * worldPos;
+    vWorldPos = worldPos.xyz;
+    vViewPos = -mvPos.xyz;
+    vViewNormal = normalize(normalMatrix * normal);
+    gl_Position = projectionMatrix * mvPos;
+  }
+`;
+
+const HOLO_SHELL_FRAGMENT_SHADER = /* glsl */ `
+  uniform float uTime;
+  uniform float uPulse;
+  uniform vec3 uInteriorColor;
+  uniform vec3 uRimColor;
+  uniform vec3 uStateTint;
+  uniform float uBaseAlpha;
+  uniform float uRimAlpha;
+  uniform float uFresnelPower;
+  uniform float uScanStrength;
+
+  varying vec3 vWorldPos;
+  varying vec3 vViewNormal;
+  varying vec3 vViewPos;
+
+  void main() {
+    vec3 N = normalize(vViewNormal);
+    if (!gl_FrontFacing) N = -N;
+    vec3 V = normalize(vViewPos);
+    float ndotv = clamp(abs(dot(N, V)), 0.0, 1.0);
+    float fresnel = pow(1.0 - ndotv, uFresnelPower);
+    float sharpRim = pow(1.0 - ndotv, uFresnelPower + 1.9);
+
+    // Dual-frequency Stark holographic scanlines + micro-grid interference
+    float fineScan = 1.0 - uScanStrength + uScanStrength * (0.5 + 0.5 * sin(vWorldPos.y * 116.0 - uTime * 3.8));
+    float crossGrid = 0.955 + 0.045 * (sin(vWorldPos.x * 62.0) * sin(vWorldPos.z * 62.0));
+    float sweepMain = exp(-pow(fract(vWorldPos.y * 0.36 - uTime * 0.24) - 0.5, 2.0) * 60.0) * 0.34;
+    float sweepSub = exp(-pow(fract(vWorldPos.y * 0.88 + uTime * 0.16) - 0.5, 2.0) * 92.0) * 0.14;
+    float sweep = sweepMain + sweepSub;
+
+    // Subtle chromatic contour shift toward platinum ice at extreme silhouette angles
+    vec3 edgeHighlight = mix(vec3(0.86, 0.97, 1.0), uStateTint, 0.28);
+    vec3 baseCol = mix(uInteriorColor, uRimColor * uStateTint, clamp(fresnel * 1.26 + sweep * 1.18, 0.0, 1.0));
+    vec3 col = mix(baseCol, edgeHighlight, clamp(sharpRim * 0.56 + sweepMain * 0.46, 0.0, 0.76));
+    col *= fineScan * crossGrid * (1.0 + uPulse * 0.36 + sweep * 0.44);
+
+    // Cleaner backface attenuation so inner skeletons stay crisp without muddiness
+    float sideScale = gl_FrontFacing ? 1.0 : 0.28;
+    float alpha = clamp((uBaseAlpha + fresnel * uRimAlpha + sharpRim * 0.20 + sweep * 0.18) * sideScale, 0.0, 0.96);
+    gl_FragColor = vec4(col, alpha);
+  }
+`;
 
 const PLUME_VERTEX_SHADER = /* glsl */ `
   varying vec3 vWorldPos;
@@ -56,119 +141,118 @@ const PLUME_FRAGMENT_SHADER = /* glsl */ `
   void main() {
     vec3 N = normalize(vViewNormal);
     vec3 V = normalize(vViewPos);
-    float core = pow(abs(dot(N, V)), 1.15);
-    float taperFade = smoothstep(0.0, 0.25, vUv.y) * smoothstep(1.0, 0.35, vUv.y);
-    float flicker = 0.85 + 0.15 * sin(vWorldPos.y * 58.0 + uTime * 28.0);
+    float core = pow(abs(dot(N, V)), 1.25);
+    float taperFade = smoothstep(0.0, 0.22, vUv.y) * smoothstep(1.0, 0.30, vUv.y);
+    // Mach-diamond plasma shock rings along exhaust axis
+    float machDiamonds = 0.78 + 0.22 * pow(0.5 + 0.5 * sin(vUv.y * 28.0 + uTime * 34.0), 3.0);
+    float flicker = 0.88 + 0.12 * sin(vWorldPos.y * 64.0 + uTime * 30.0);
+    vec3 hotCore = vec3(0.95, 0.99, 1.0);
     vec3 col = mix(uRimColor, uBaseColor, core);
-    float alpha = clamp(uOpacity * core * taperFade * flicker, 0.0, 0.92);
+    col = mix(col, hotCore, pow(core, 3.0) * 0.65 * machDiamonds);
+    float alpha = clamp(uOpacity * core * taperFade * flicker * machDiamonds, 0.0, 0.95);
     gl_FragColor = vec4(col, alpha);
   }
 `;
 
-function attachHoloScanToPbrMaterial(
-  _mat: THREE.MeshPhysicalMaterial,
-  _pbrUniforms: Array<{ uTime: { value: number }; uPulse: { value: number } }>,
-  _rimColorHex: number,
-  _scanStrength = 0.0
-): void {
-  // Zero self-illumination: armor relies strictly on physical studio PBR reflections.
+function createHoloShellShader(opts: {
+  interiorHex: number;
+  rimHex: number;
+  baseAlpha: number;
+  rimAlpha: number;
+  fresnelPower: number;
+  scanStrength: number;
+  role: 'primary' | 'detail' | 'chrome' | 'inner' | 'coil' | 'core';
+}): THREE.ShaderMaterial {
+  const mat = new THREE.ShaderMaterial({
+    uniforms: {
+      uTime: { value: 0 },
+      uPulse: { value: 0 },
+      uInteriorColor: { value: new THREE.Color(opts.interiorHex) },
+      uRimColor: { value: new THREE.Color(opts.rimHex) },
+      uStateTint: { value: new THREE.Color(0xffffff) },
+      uBaseAlpha: { value: opts.baseAlpha },
+      uRimAlpha: { value: opts.rimAlpha },
+      uFresnelPower: { value: opts.fresnelPower },
+      uScanStrength: { value: opts.scanStrength },
+    },
+    vertexShader: HOLO_SHELL_VERTEX_SHADER,
+    fragmentShader: HOLO_SHELL_FRAGMENT_SHADER,
+    transparent: true,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+    blending: THREE.NormalBlending,
+  });
+  mat.userData.holoRole = opts.role;
+  return mat;
 }
 
-export function createMark85Palette(textures?: Mark85PbrTextureSet | null): Mark85HoloPalette {
+export function createMark85Palette(_textures?: Mark85PbrTextureSet | null): Mark85HoloPalette {
   const pbrUniforms: Array<{ uTime: { value: number }; uPulse: { value: number } }> = [];
 
-  // 1. Primary Metallic Stark Cobalt-Blue Carapace (pure opaque die-cast lacquer, zero self-glow)
-  const primaryHolo = new THREE.MeshPhysicalMaterial({
-    color: 0x1652c4,
-    metalness: 0.90,
-    roughness: 0.16,
-    clearcoat: 1.0,
-    clearcoatRoughness: 0.04,
-    anisotropy: 0.65,
-    reflectivity: 1.0,
-    specularIntensity: 1.0,
-    specularColor: new THREE.Color(0xdbeafe),
-    iridescence: 0.12,
-    iridescenceIOR: 1.45,
-    envMapIntensity: 1.85,
-    emissive: 0x000000,
-    emissiveIntensity: 0.0,
-    bumpMap: textures?.armorBumpMap ?? null,
-    bumpScale: 0.008,
-    roughnessMap: textures?.armorRoughnessMap ?? null,
+  // 1. Primary Translucent Stark Sapphire-Blue Hologram Shell (crisp cyan-mint Fresnel contour)
+  const primaryHolo = createHoloShellShader({
+    interiorHex: 0x0a3b94,
+    rimHex: 0x38e8ff,
+    baseAlpha: 0.24,
+    rimAlpha: 0.72,
+    fresnelPower: 1.95,
+    scanStrength: 0.09,
+    role: 'primary',
   });
 
-  // 2. Polished Titanium-Ice-Blue Secondary Armor Trim (crisp metallic contrast, zero self-glow)
-  const detailHolo = new THREE.MeshPhysicalMaterial({
-    color: 0x5aa8e6,
-    metalness: 0.95,
-    roughness: 0.12,
-    clearcoat: 1.0,
-    clearcoatRoughness: 0.03,
-    anisotropy: 0.72,
-    reflectivity: 1.0,
-    specularIntensity: 1.0,
-    specularColor: new THREE.Color(0xf0f9ff),
-    envMapIntensity: 1.95,
-    emissive: 0x000000,
-    emissiveIntensity: 0.0,
-    bumpMap: textures?.armorBumpMap ?? null,
-    bumpScale: 0.007,
-    roughnessMap: textures?.armorRoughnessMap ?? null,
+  // 2. Crisp Electric Ice-Cyan Outer Armor Trim & Seams
+  const detailHolo = createHoloShellShader({
+    interiorHex: 0x0c63a8,
+    rimHex: 0xc2f2ff,
+    baseAlpha: 0.30,
+    rimAlpha: 0.78,
+    fresnelPower: 1.65,
+    scanStrength: 0.06,
+    role: 'detail',
   });
 
-  // 3. Mirror Titanium-Chrome Actuator Steel (hydraulic pistons, knee hinge pins, thruster bells)
-  const chromeHolo = new THREE.MeshPhysicalMaterial({
-    color: 0x94ccf5,
-    metalness: 0.98,
-    roughness: 0.08,
-    clearcoat: 1.0,
-    clearcoatRoughness: 0.02,
-    reflectivity: 1.0,
-    specularIntensity: 1.0,
-    specularColor: new THREE.Color(0xffffff),
-    envMapIntensity: 2.1,
-    emissive: 0x000000,
-    emissiveIntensity: 0.0,
+  // 3. Bright Precision Titanium-Holo Actuators & Thruster Bells
+  const chromeHolo = createHoloShellShader({
+    interiorHex: 0x38bdf8,
+    rimHex: 0xf8fdff,
+    baseAlpha: 0.36,
+    rimAlpha: 0.82,
+    fresnelPower: 1.50,
+    scanStrength: 0.04,
+    role: 'chrome',
   });
 
-  // 4. Deep Anodized Navy-Steel Mechanical Inner Frame
-  const innerHolo = new THREE.MeshPhysicalMaterial({
-    color: 0x0c285e,
-    metalness: 0.86,
-    roughness: 0.28,
-    clearcoat: 0.45,
-    clearcoatRoughness: 0.16,
-    envMapIntensity: 1.35,
-    emissive: 0x000000,
-    emissiveIntensity: 0.0,
-    bumpMap: textures?.frameBumpMap ?? null,
-    bumpScale: 0.014,
-    roughnessMap: textures?.frameRoughnessMap ?? null,
+  // 4. Deep Sub-Surface Mechanical Skeleton Layer (crisp inner contrast beneath shells)
+  const innerHolo = createHoloShellShader({
+    interiorHex: 0x051a44,
+    rimHex: 0x22d3ee,
+    baseAlpha: 0.16,
+    rimAlpha: 0.46,
+    fresnelPower: 2.25,
+    scanStrength: 0.11,
+    role: 'inner',
   });
 
-  // 5. Precision Wire-Wound Induction Coil Material (Arc Reactor)
-  const coilHolo = new THREE.MeshPhysicalMaterial({
-    color: 0x2e8be6,
-    metalness: 0.96,
-    roughness: 0.14,
-    clearcoat: 0.92,
-    clearcoatRoughness: 0.05,
-    envMapIntensity: 1.85,
-    emissive: 0x000000,
-    emissiveIntensity: 0.0,
-    bumpMap: textures?.coilBumpMap ?? null,
-    bumpScale: 0.022,
+  // 5. Arc Reactor Holographic Coil Windings (subtle teal-gold electric contrast)
+  const coilHolo = createHoloShellShader({
+    interiorHex: 0x1e40af,
+    rimHex: 0x67e8f9,
+    baseAlpha: 0.34,
+    rimAlpha: 0.78,
+    fresnelPower: 1.72,
+    scanStrength: 0.06,
+    role: 'coil',
   });
 
-  // 6. Machined Crystal Ice-Blue Lens Material (zero self-illumination / zero glow)
-  const reactorCore = new THREE.MeshStandardMaterial({
-    color: 0xbae6fd,
-    emissive: 0x000000,
-    emissiveIntensity: 0.0,
-    roughness: 0.10,
-    metalness: 0.38,
-    envMapIntensity: 2.0,
+  // 6. Luminous Crisp White-Ice Core / Eyes / Repulsor Disk (clean razor glow)
+  const reactorCore = createHoloShellShader({
+    interiorHex: 0x7dd3fc,
+    rimHex: 0xffffff,
+    baseAlpha: 0.78,
+    rimAlpha: 0.96,
+    fresnelPower: 1.20,
+    scanStrength: 0.02,
+    role: 'core',
   });
 
   const thrusterPlume = new THREE.ShaderMaterial({
@@ -201,8 +285,30 @@ export function createMark85Palette(textures?: Mark85PbrTextureSet | null): Mark
     blending: THREE.NormalBlending,
   });
 
-  const glowSpriteMat = null;
-  void attachHoloScanToPbrMaterial;
+  const edgePrimaryMat = new THREE.LineBasicMaterial({
+    color: 0x38bdf8,
+    transparent: true,
+    opacity: 0.50,
+    depthWrite: false,
+  });
+  const edgeDetailMat = new THREE.LineBasicMaterial({
+    color: 0xc2f2ff,
+    transparent: true,
+    opacity: 0.68,
+    depthWrite: false,
+  });
+  const edgeInnerMat = new THREE.LineBasicMaterial({
+    color: 0x1e40af,
+    transparent: true,
+    opacity: 0.30,
+    depthWrite: false,
+  });
+  const edgeCoreMat = new THREE.LineBasicMaterial({
+    color: 0xf8fdff,
+    transparent: true,
+    opacity: 0.84,
+    depthWrite: false,
+  });
 
   return {
     primaryHolo,
@@ -213,20 +319,258 @@ export function createMark85Palette(textures?: Mark85PbrTextureSet | null): Mark
     reactorCore,
     thrusterPlume,
     innerPlume,
-    glowSpriteMat,
-    shaderMaterials: [thrusterPlume, innerPlume],
+    edgePrimaryMat,
+    edgeDetailMat,
+    edgeInnerMat,
+    edgeCoreMat,
+    glowSpriteMat: null,
+    shaderMaterials: [
+      primaryHolo,
+      detailHolo,
+      chromeHolo,
+      innerHolo,
+      coilHolo,
+      reactorCore,
+      thrusterPlume,
+      innerPlume,
+    ],
     pbrUniforms,
   };
 }
 
-function addPart(
+const edgesCache = new WeakMap<THREE.BufferGeometry, THREE.EdgesGeometry>();
+
+function getCachedEdgesGeometry(geometry: THREE.BufferGeometry, thresholdAngle: number): THREE.EdgesGeometry {
+  let cached = edgesCache.get(geometry);
+  if (!cached) {
+    cached = new THREE.EdgesGeometry(geometry, thresholdAngle);
+    edgesCache.set(geometry, cached);
+  }
+  return cached;
+}
+
+const edgeMatCache = new WeakMap<THREE.Material, THREE.LineBasicMaterial>();
+
+function getEdgeLineMaterialForShell(shellMat: THREE.Material): THREE.LineBasicMaterial {
+  const cached = edgeMatCache.get(shellMat);
+  if (cached) return cached;
+  const role = String(shellMat.userData?.holoRole || 'primary');
+  const mat = new THREE.LineBasicMaterial({
+    color:
+      role === 'core'
+        ? 0xf0f9ff
+        : role === 'detail' || role === 'chrome'
+          ? 0xbae6fd
+          : role === 'inner'
+            ? 0x2563eb
+            : 0x38bdf8,
+    transparent: true,
+    opacity:
+      role === 'core'
+        ? 0.78
+        : role === 'detail' || role === 'chrome'
+          ? 0.58
+          : role === 'inner'
+            ? 0.28
+            : 0.42,
+    depthWrite: false,
+  });
+  edgeMatCache.set(shellMat, mat);
+  return mat;
+}
+
+export function createMark85FinishMaterials(): Mark85FinishMaterialSet {
+  // Metallic crimson-red lacquer armor matching the attached Mark 85 reference
+  const red = new THREE.MeshPhysicalMaterial({
+    color: 0x960e19,
+    metalness: 0.90,
+    roughness: 0.22,
+    clearcoat: 1.0,
+    clearcoatRoughness: 0.08,
+    envMapIntensity: 1.35,
+  });
+
+  // Champagne-titanium gold plates matching bicep, shoulder, thigh & faceplate
+  const gold = new THREE.MeshPhysicalMaterial({
+    color: 0xcdb57b,
+    metalness: 0.94,
+    roughness: 0.19,
+    clearcoat: 0.85,
+    clearcoatRoughness: 0.14,
+    envMapIntensity: 1.4,
+  });
+
+  // Dark brushed titanium-gunmetal under-frame, oblique ribs & joints
+  const gunmetal = new THREE.MeshPhysicalMaterial({
+    color: 0x373d47,
+    metalness: 0.84,
+    roughness: 0.36,
+    clearcoat: 0.25,
+    clearcoatRoughness: 0.28,
+    envMapIntensity: 1.1,
+  });
+
+  // Brushed silver reactor bezel & trim accents
+  const silver = new THREE.MeshPhysicalMaterial({
+    color: 0xbac3cf,
+    metalness: 0.92,
+    roughness: 0.20,
+    clearcoat: 0.65,
+    clearcoatRoughness: 0.12,
+    envMapIntensity: 1.35,
+  });
+
+  // Brilliant white-cyan glowing Arc Reactor & repulsors
+  const core = new THREE.MeshStandardMaterial({
+    color: 0xf2fdff,
+    emissive: 0x96eeff,
+    emissiveIntensity: 3.1,
+    roughness: 0.1,
+    metalness: 0.0,
+  });
+
+  // Crisp warm-white illuminated eye slits
+  const eye = new THREE.MeshStandardMaterial({
+    color: 0xfffdf2,
+    emissive: 0xffe8a6,
+    emissiveIntensity: 2.7,
+    roughness: 0.12,
+    metalness: 0.0,
+  });
+
+  // Matte yellow 3D-print sculpt matching the right-hand reference figure
+  const yellowBody = new THREE.MeshPhysicalMaterial({
+    color: 0xebd118,
+    metalness: 0.06,
+    roughness: 0.56,
+    clearcoat: 0.08,
+    clearcoatRoughness: 0.5,
+    envMapIntensity: 0.72,
+  });
+
+  const yellowCrease = new THREE.MeshPhysicalMaterial({
+    color: 0xcab00e,
+    metalness: 0.08,
+    roughness: 0.64,
+    clearcoat: 0.04,
+    envMapIntensity: 0.6,
+  });
+
+  const yellowCore = new THREE.MeshStandardMaterial({
+    color: 0xfff275,
+    emissive: 0xc7aa00,
+    emissiveIntensity: 0.35,
+    roughness: 0.5,
+    metalness: 0.05,
+  });
+
+  return {
+    red,
+    gold,
+    gunmetal,
+    silver,
+    core,
+    eye,
+    yellowBody,
+    yellowCrease,
+    yellowCore,
+    dispose: () => {
+      red.dispose();
+      gold.dispose();
+      gunmetal.dispose();
+      silver.dispose();
+      core.dispose();
+      eye.dispose();
+      yellowBody.dispose();
+      yellowCrease.dispose();
+      yellowCore.dispose();
+    },
+  };
+}
+
+export function applyMark85FinishMode(
+  target: THREE.Object3D,
+  mode: Mark85ArmorFinishMode,
+  finishes: Mark85FinishMaterialSet
+): void {
+  target.traverse((child) => {
+    if (child instanceof THREE.LineSegments) {
+      child.visible = mode === 'holo';
+      return;
+    }
+    if (!(child instanceof THREE.Mesh)) return;
+    if (!child.userData.originalHoloMat) {
+      child.userData.originalHoloMat = child.material;
+    }
+    const origMat = child.userData.originalHoloMat as THREE.Material;
+    if (mode === 'holo') {
+      child.material = origMat;
+      return;
+    }
+    const explicitRole = child.userData.armorRole as Mark85ArmorRole | undefined;
+    const holoRole = String(origMat?.userData?.holoRole || 'primary');
+    const resolvedRole: Mark85ArmorRole =
+      explicitRole ||
+      (holoRole === 'core'
+        ? 'core'
+        : holoRole === 'inner'
+          ? 'gunmetal'
+          : holoRole === 'chrome'
+            ? 'silver'
+            : holoRole === 'detail' || holoRole === 'coil'
+              ? 'gold'
+              : 'red');
+
+    if (mode === 'yellow') {
+      if (resolvedRole === 'core' || resolvedRole === 'eye') {
+        child.material = finishes.yellowCore;
+      } else if (resolvedRole === 'gunmetal') {
+        child.material = finishes.yellowCrease;
+      } else {
+        child.material = finishes.yellowBody;
+      }
+      return;
+    }
+
+    child.material = finishes[resolvedRole];
+  });
+}
+
+export function addPart(
   parent: THREE.Object3D,
   geometry: THREE.BufferGeometry,
-  material: THREE.Material
+  material: THREE.Material,
+  armorRole?: Mark85ArmorRole
 ): THREE.Mesh {
   const mesh = new THREE.Mesh(geometry, material);
+  if (armorRole) {
+    mesh.userData.armorRole = armorRole;
+  }
+  const role = String(material.userData?.holoRole || 'primary');
+  const threshold = role === 'detail' || role === 'chrome' || role === 'core' ? 19 : 23;
+  const edgesGeo = getCachedEdgesGeometry(geometry, threshold);
+  if (edgesGeo.attributes.position && edgesGeo.attributes.position.count > 0) {
+    const edgeLines = new THREE.LineSegments(edgesGeo, getEdgeLineMaterialForShell(material));
+    edgeLines.renderOrder = 2;
+    mesh.add(edgeLines);
+  }
   parent.add(mesh);
   return mesh;
+}
+
+export function registerExplodePart(
+  handles: Mark85AnimatedHandles | undefined,
+  obj: THREE.Object3D,
+  dx: number,
+  dy: number,
+  dz: number
+): void {
+  if (!handles?.explodeParts) return;
+  handles.explodeParts.push({
+    obj,
+    basePos: obj.position.clone(),
+    offset: new THREE.Vector3(dx, dy, dz),
+  });
 }
 
 function addGlowHalo(
@@ -616,7 +960,8 @@ function addOrientedLimb(
   slicesNormalized: Array<Omit<LoftSlice, 'y'> & { t: number }>,
   material: THREE.Material,
   radialSegments = 38,
-  verticalSamples = 20
+  verticalSamples = 20,
+  armorRole?: Mark85ArmorRole
 ): THREE.Mesh {
   const v0 = new THREE.Vector3(...p0);
   const v1 = new THREE.Vector3(...p1);
@@ -628,7 +973,7 @@ function addOrientedLimb(
     y: (sn.t - 0.5) * len,
   }));
   const geo = createLoftedArmorGeometry(slices, radialSegments, verticalSamples);
-  const mesh = addPart(parent, geo, material);
+  const mesh = addPart(parent, geo, material, armorRole);
   mesh.position.addVectors(v0, v1).multiplyScalar(0.5);
   mesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.normalize());
   return mesh;
@@ -639,7 +984,8 @@ function addOrientedLimb(
  */
 function buildSculptedMark45Helmet(
   parent: THREE.Group,
-  palette: Mark85HoloPalette
+  palette: Mark85HoloPalette,
+  handles?: Mark85AnimatedHandles
 ): THREE.Group {
   const head = new THREE.Group();
   head.position.set(0, 0.905, 0.015);
@@ -757,7 +1103,7 @@ function buildSculptedMark45Helmet(
   craniumGeo.setAttribute('uv', new THREE.Float32BufferAttribute(craniumUvs, 2));
   craniumGeo.setIndex(craniumIdx);
   craniumGeo.computeVertexNormals();
-  addPart(head, craniumGeo, palette.primaryHolo);
+  addPart(head, craniumGeo, palette.primaryHolo, 'red');
 
   // Flush Mark 45 Faceplate Inlay Mask (wider across cheekbones, iconic center forehead notch)
   const fGu = 22;
@@ -842,7 +1188,8 @@ function buildSculptedMark45Helmet(
   maskGeo.setAttribute('uv', new THREE.Float32BufferAttribute(fUvs, 2));
   maskGeo.setIndex(fIdx);
   maskGeo.computeVertexNormals();
-  addPart(head, maskGeo, palette.detailHolo);
+  const maskMesh = addPart(head, maskGeo, palette.detailHolo, 'gold');
+  registerExplodePart(handles, maskMesh, 0, 0.02, 0.14);
 
   // Twin Glowing Slanted Eyes nested cleanly inside brow shadows
   const eyeGeo = createContouredArmorPlate({
@@ -856,7 +1203,7 @@ function buildSculptedMark45Helmet(
     cornerRoundness: 5.5,
   });
   for (const side of [-1, 1] as const) {
-    const eye = addPart(head, eyeGeo, palette.reactorCore);
+    const eye = addPart(head, eyeGeo, palette.reactorCore, 'eye');
     eye.position.set(side * 0.036, 0.015, 0.118);
     eye.rotation.z = side * 0.14;
     eye.rotation.y = side * 0.28;
@@ -866,7 +1213,8 @@ function buildSculptedMark45Helmet(
   const mouthVent = addPart(
     head,
     createContouredArmorPlate({ width: 0.048, height: 0.006, thickness: 0.006, bendX: 0.006, cornerRoundness: 6 }),
-    palette.innerHolo
+    palette.innerHolo,
+    'gunmetal'
   );
   mouthVent.position.set(0, -0.066, 0.110);
 
@@ -880,9 +1228,10 @@ function buildSculptedMark45Helmet(
   ];
   const earGeo = new THREE.LatheGeometry(earProfile, 30);
   for (const side of [-1, 1] as const) {
-    const ear = addPart(head, earGeo, palette.detailHolo);
+    const ear = addPart(head, earGeo, palette.detailHolo, 'gold');
     ear.rotation.z = side * -Math.PI / 2;
     ear.position.set(side * 0.097, -0.006, -0.002);
+    registerExplodePart(handles, ear, side * 0.09, 0, 0);
   }
 
   return head;
@@ -908,7 +1257,8 @@ function buildArticulatedArmoredFinger(
       16,
       14
     ),
-    palette.innerHolo
+    palette.innerHolo,
+    'gunmetal'
   );
 
   for (let seg = 0; seg < joints.length - 1; seg++) {
@@ -937,7 +1287,8 @@ function buildArticulatedArmoredFinger(
         20,
         12
       ),
-      seg === 0 ? palette.detailHolo : palette.primaryHolo
+      seg === 0 ? palette.detailHolo : palette.primaryHolo,
+      seg === 0 ? 'gunmetal' : 'red'
     );
     phalanx.position.copy(mid);
     phalanx.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.normalize());
@@ -972,7 +1323,8 @@ export function buildMark85SuitGroup(
   const root = new THREE.Group();
 
   // --- A. HELMET ---
-  buildSculptedMark45Helmet(root, palette);
+  const helmetGroup = buildSculptedMark45Helmet(root, palette, handles);
+  registerExplodePart(handles, helmetGroup, 0, 0.16, 0.02);
 
   // --- B. COMPACT MUSCULAR NECK & COLLAR COWL ---
   addOrientedLimb(
@@ -989,12 +1341,17 @@ export function buildMark85SuitGroup(
     12
   );
   for (let nr = 0; nr < 2; nr++) {
-    const ring = addPart(root, new THREE.TorusGeometry(0.068 + nr * 0.008, 0.009, 10, 28), palette.primaryHolo);
+    const ring = addPart(
+      root,
+      new THREE.TorusGeometry(0.068 + nr * 0.008, 0.009, 10, 28),
+      palette.primaryHolo,
+      nr === 0 ? 'red' : 'gunmetal'
+    );
     ring.rotation.x = Math.PI / 2 + 0.08;
     ring.position.set(0, 0.775 - nr * 0.032, 0.008);
   }
 
-  // --- C. UNIFIED ANATOMICAL MARK 45 TORSO CARAPACE (cobalt primary + cyan detail + navy joints) ---
+  // --- C. UNIFIED ANATOMICAL MARK 85 TORSO CARAPACE ---
   const torsoCarapaceGeo = createLoftedArmorGeometry(
     [
       { y: 0.04, rx: 0.150, rz: 0.114, squareness: 1.30, frontPinch: 0.012 },
@@ -1008,7 +1365,7 @@ export function buildMark85SuitGroup(
     56,
     34
   );
-  addPart(root, torsoCarapaceGeo, palette.primaryHolo);
+  addPart(root, torsoCarapaceGeo, palette.primaryHolo, 'red');
 
   // Subtle recessed waist mechanical belt band
   const waistBelt = addPart(
@@ -1021,7 +1378,8 @@ export function buildMark85SuitGroup(
       40,
       8
     ),
-    palette.innerHolo
+    palette.innerHolo,
+    'gunmetal'
   );
   waistBelt.position.z = 0.0;
 
@@ -1042,14 +1400,16 @@ export function buildMark85SuitGroup(
         skewX: side * 0.016,
         cornerRoundness: 4.8,
       }),
-      palette.primaryHolo
+      palette.primaryHolo,
+      'red'
     );
     pec.position.set(side * 0.126, 0.588, 0.142);
     pec.rotation.y = side * 0.28;
     pec.rotation.x = -0.10;
     pec.rotation.z = side * 0.08;
+    registerExplodePart(handles, pec, side * 0.08, 0.05, 0.16);
 
-    // Clavicle & Trap Collar Accent Trim
+    // Clavicle & Trap Collar Accent Trim (gold shoulder-collar accent matching reference)
     const clavTrim = addPart(
       root,
       createContouredArmorPlate({
@@ -1064,11 +1424,13 @@ export function buildMark85SuitGroup(
         skewX: side * 0.014,
         cornerRoundness: 5.0,
       }),
-      palette.detailHolo
+      palette.detailHolo,
+      'gold'
     );
     clavTrim.position.set(side * 0.132, 0.658, 0.138);
     clavTrim.rotation.y = side * 0.28;
     clavTrim.rotation.z = side * 0.18;
+    registerExplodePart(handles, clavTrim, side * 0.06, 0.08, 0.12);
 
     // Trapezius Shoulder Cowl bridging Neck to Pauldrons
     const trapCowl = addPart(
@@ -1084,14 +1446,15 @@ export function buildMark85SuitGroup(
         taperBottom: 1.08,
         cornerRoundness: 4.8,
       }),
-      palette.primaryHolo
+      palette.primaryHolo,
+      'red'
     );
     trapCowl.position.set(side * 0.146, 0.720, 0.040);
     trapCowl.rotation.y = side * 0.28;
     trapCowl.rotation.x = -0.62;
     trapCowl.rotation.z = side * -0.18;
 
-    // Twin Glowing Blue Mark 45 Trapezoidal Under-Chest Vents (790e5bee!)
+    // Twin Under-Chest Mechanical Vents
     const ventHousing = addPart(
       root,
       createContouredArmorPlate({
@@ -1104,7 +1467,8 @@ export function buildMark85SuitGroup(
         taperBottom: 0.80,
         cornerRoundness: 5.2,
       }),
-      palette.detailHolo
+      palette.detailHolo,
+      'gunmetal'
     );
     ventHousing.position.set(side * 0.132, 0.495, 0.144);
     ventHousing.rotation.y = side * 0.38;
@@ -1119,13 +1483,14 @@ export function buildMark85SuitGroup(
         bendX: 0.008,
         cornerRoundness: 5.2,
       }),
-      palette.reactorCore
+      palette.reactorCore,
+      'silver'
     );
     ventGlow.position.set(side * 0.135, 0.495, 0.152);
     ventGlow.rotation.y = side * 0.38;
     ventGlow.rotation.z = side * -0.22;
 
-    // 4 Swept Oblique Rib Strakes wrapping cleanly around waist
+    // 4 Swept Oblique Rib Strakes wrapping cleanly around waist (gunmetal/gold trim matching reference)
     for (let rv = 0; rv < 4; rv++) {
       const rib = addPart(
         root,
@@ -1140,7 +1505,8 @@ export function buildMark85SuitGroup(
           taperBottom: 0.88,
           cornerRoundness: 5.2,
         }),
-        rv === 0 ? palette.detailHolo : palette.primaryHolo
+        rv === 0 ? palette.detailHolo : palette.primaryHolo,
+        rv === 0 ? 'gold' : 'gunmetal'
       );
       rib.position.set(side * (0.148 - rv * 0.008), 0.415 - rv * 0.050, 0.114 - rv * 0.004);
       rib.rotation.y = side * 0.70;
@@ -1148,24 +1514,49 @@ export function buildMark85SuitGroup(
     }
   }
 
-  // Flush Circular Chest Arc Reactor Housing + Full Glowing Disk (never occluded by pecs!)
-  const chestBezelProfile = [
-    new THREE.Vector2(0.030, 0.0),
-    new THREE.Vector2(0.078, 0.0),
-    new THREE.Vector2(0.084, 0.012),
-    new THREE.Vector2(0.068, 0.026),
-    new THREE.Vector2(0.046, 0.026),
-    new THREE.Vector2(0.036, 0.014),
-    new THREE.Vector2(0.030, 0.014),
-  ];
-  const chestBezel = addPart(root, new THREE.LatheGeometry(chestBezelProfile, 44), palette.detailHolo);
-  chestBezel.rotation.x = Math.PI / 2;
-  chestBezel.position.set(0, 0.582, 0.162);
+  // Iconic Mark 85 Rounded Inverted-Triangle Chest Arc Reactor Housing + Brilliant Core
+  const triOuterShape = createInvertedTriangleShape(0.088);
+  const triBezelGeo = new THREE.ExtrudeGeometry(triOuterShape, {
+    depth: 0.020,
+    bevelEnabled: true,
+    bevelThickness: 0.008,
+    bevelSize: 0.006,
+    bevelSegments: 4,
+    curveSegments: 24,
+  });
+  triBezelGeo.center();
+  const chestBezel = addPart(root, triBezelGeo, palette.detailHolo, 'silver');
+  chestBezel.position.set(0, 0.582, 0.172);
+  registerExplodePart(handles, chestBezel, 0, 0, 0.22);
 
-  const chestCoreGlow = addPart(root, new THREE.CylinderGeometry(0.044, 0.044, 0.012, 36), palette.reactorCore);
-  chestCoreGlow.rotation.x = Math.PI / 2;
-  chestCoreGlow.position.set(0, 0.582, 0.180);
+  const triInnerShape = createInvertedTriangleShape(0.062);
+  const triCoreGeo = new THREE.ExtrudeGeometry(triInnerShape, {
+    depth: 0.014,
+    bevelEnabled: true,
+    bevelThickness: 0.004,
+    bevelSize: 0.003,
+    bevelSegments: 3,
+    curveSegments: 24,
+  });
+  triCoreGeo.center();
+  const chestCoreGlow = addPart(root, triCoreGeo, palette.reactorCore, 'core');
+  chestCoreGlow.position.set(0, 0.582, 0.184);
+  registerExplodePart(handles, chestCoreGlow, 0, 0, 0.12);
   addGlowHalo(root, palette, 0, 0.582, 0.200, 0.28);
+
+  // Internal Chest Reactor Turbine Coil + Thoracic Energy Spine Bus (visible when diving inside chest)
+  const chestInternalTurbine = addPart(root, new THREE.TorusGeometry(0.056, 0.010, 12, 36), palette.coilHolo, 'silver');
+  chestInternalTurbine.position.set(0, 0.582, 0.118);
+  handles.reactorRings.push(chestInternalTurbine);
+
+  const innerSpineBus = addPart(root, new THREE.CylinderGeometry(0.020, 0.016, 0.52, 16), palette.reactorCore, 'gunmetal');
+  innerSpineBus.position.set(0, 0.44, 0.01);
+
+  for (const side of [-1, 1] as const) {
+    const innerPowerConduit = addPart(root, new THREE.CylinderGeometry(0.012, 0.012, 0.26, 12), palette.coilHolo, 'gold');
+    innerPowerConduit.position.set(side * 0.075, 0.52, 0.048);
+    innerPowerConduit.rotation.z = side * 0.24;
+  }
 
   // 4 Contoured Chevron Abdominal Armor Plates
   for (let i = 0; i < 4; i++) {
@@ -1185,9 +1576,11 @@ export function buildMark85SuitGroup(
         taperBottom: 0.86,
         cornerRoundness: 5.0,
       }),
-      palette.primaryHolo
+      palette.primaryHolo,
+      i === 3 ? 'gunmetal' : 'red'
     );
     ab.position.set(0, ay, 0.132 - i * 0.005);
+    registerExplodePart(handles, ab, 0, -i * 0.015, 0.14);
   }
 
   // Dorsal Back Carapace, Scapula Airbrakes, 6 Spine Vertebrae & Glutes
@@ -1204,10 +1597,12 @@ export function buildMark85SuitGroup(
       taperBottom: 0.76,
       cornerRoundness: 4.8,
     }),
-    palette.primaryHolo
+    palette.primaryHolo,
+    'red'
   );
   upperBackShroud.position.set(0, 0.648, -0.144);
   upperBackShroud.rotation.x = 0.18;
+  registerExplodePart(handles, upperBackShroud, 0, 0.06, -0.18);
 
   for (const side of [-1, 1] as const) {
     const scapula = addPart(
@@ -1224,11 +1619,14 @@ export function buildMark85SuitGroup(
         skewX: side * -0.012,
         cornerRoundness: 4.8,
       }),
-      palette.primaryHolo
+      palette.primaryHolo,
+      'red'
     );
     scapula.position.set(side * 0.114, 0.515, -0.142);
     scapula.rotation.y = side * -0.26;
     scapula.rotation.x = 0.08;
+    registerExplodePart(handles, scapula, side * 0.12, 0.04, -0.18);
+    handles.wingBlades.push(scapula);
 
     const dorsalTrim = addPart(
       root,
@@ -1243,7 +1641,8 @@ export function buildMark85SuitGroup(
         taperBottom: 0.72,
         cornerRoundness: 5.0,
       }),
-      palette.detailHolo
+      palette.detailHolo,
+      'gold'
     );
     dorsalTrim.position.set(side * 0.142, 0.478, -0.128);
     dorsalTrim.rotation.y = side * -0.44;
@@ -1261,7 +1660,8 @@ export function buildMark85SuitGroup(
         taperBottom: 0.78,
         cornerRoundness: 4.4,
       }),
-      palette.primaryHolo
+      palette.primaryHolo,
+      'red'
     );
     glute.position.set(side * 0.088, 0.082, -0.112);
     glute.rotation.y = side * -0.22;
@@ -1284,7 +1684,8 @@ export function buildMark85SuitGroup(
         taperBottom: 0.72,
         cornerRoundness: 5.0,
       }),
-      sv % 2 === 0 ? palette.detailHolo : palette.primaryHolo
+      sv % 2 === 0 ? palette.detailHolo : palette.primaryHolo,
+      sv % 2 === 0 ? 'gold' : 'gunmetal'
     );
     vert.position.set(0, vy, -0.146 + sv * 0.005);
   }
@@ -1301,7 +1702,8 @@ export function buildMark85SuitGroup(
       40,
       16
     ),
-    palette.primaryHolo
+    palette.primaryHolo,
+    'red'
   );
   pelvis.position.set(0, 0.092, 0.005);
 
@@ -1319,7 +1721,8 @@ export function buildMark85SuitGroup(
       taperBottom: 0.56,
       cornerRoundness: 5.0,
     }),
-    palette.detailHolo
+    palette.detailHolo,
+    'red'
   );
   codpiecePlate.position.set(0, 0.078, 0.114);
 
@@ -1334,7 +1737,7 @@ export function buildMark85SuitGroup(
   ];
   const hipSocketGeo = new THREE.LatheGeometry(hipSocketProfile, 36);
   for (const side of [-1, 1] as const) {
-    const hipMedallion = addPart(root, hipSocketGeo, palette.detailHolo);
+    const hipMedallion = addPart(root, hipSocketGeo, palette.detailHolo, 'gold');
     hipMedallion.rotation.z = side * -Math.PI / 2;
     hipMedallion.position.set(side * 0.160, 0.088, 0.006);
   }
@@ -1348,7 +1751,7 @@ export function buildMark85SuitGroup(
     root.add(shoulderPivot);
 
     // Shoulder Mechanical Socket + Sleek Sloped Mark 45 Pauldron Shell
-    addPart(shoulderPivot, new THREE.SphereGeometry(0.078, 24, 20), palette.innerHolo);
+    addPart(shoulderPivot, new THREE.SphereGeometry(0.078, 24, 20), palette.innerHolo, 'gunmetal');
 
     const pauldron = addPart(
       shoulderPivot,
@@ -1362,10 +1765,12 @@ export function buildMark85SuitGroup(
         36,
         18
       ),
-      palette.primaryHolo
+      palette.primaryHolo,
+      'red'
     );
     pauldron.position.set(side * 0.028, -0.006, 0.0);
     pauldron.rotation.z = side * 0.24;
+    registerExplodePart(handles, pauldron, side * 0.14, 0.06, 0);
 
     const pauldronCrest = addPart(
       shoulderPivot,
@@ -1380,11 +1785,13 @@ export function buildMark85SuitGroup(
         taperBottom: 1.06,
         cornerRoundness: 5.0,
       }),
-      palette.detailHolo
+      palette.detailHolo,
+      'gold'
     );
     pauldronCrest.position.set(side * 0.054, 0.036, 0.002);
     pauldronCrest.rotation.y = side * (Math.PI * 0.46);
     pauldronCrest.rotation.x = -0.34;
+    registerExplodePart(handles, pauldronCrest, side * 0.18, 0.10, 0.02);
 
     // Seamless Upper Arm -> Bicep Sleeve -> Elbow
     addOrientedLimb(
@@ -1398,7 +1805,8 @@ export function buildMark85SuitGroup(
       ],
       palette.innerHolo,
       32,
-      14
+      14,
+      'gunmetal'
     );
     addOrientedLimb(
       shoulderPivot,
@@ -1411,7 +1819,8 @@ export function buildMark85SuitGroup(
       ],
       palette.primaryHolo,
       34,
-      16
+      16,
+      'gold'
     );
 
     const elbowPivot = new THREE.Group();
@@ -1420,7 +1829,7 @@ export function buildMark85SuitGroup(
     elbowPivot.rotation.z = side * -0.06;
     shoulderPivot.add(elbowPivot);
 
-    const elbowCap = addPart(elbowPivot, new THREE.CylinderGeometry(0.054, 0.054, 0.106, 24), palette.innerHolo);
+    const elbowCap = addPart(elbowPivot, new THREE.CylinderGeometry(0.054, 0.054, 0.106, 24), palette.innerHolo, 'gunmetal');
     elbowCap.rotation.z = Math.PI / 2;
 
     addOrientedLimb(
@@ -1435,7 +1844,8 @@ export function buildMark85SuitGroup(
       ],
       palette.primaryHolo,
       36,
-      20
+      20,
+      'red'
     );
 
     const forearmBlade = addPart(
@@ -1451,7 +1861,8 @@ export function buildMark85SuitGroup(
         taperBottom: 0.68,
         cornerRoundness: 5.0,
       }),
-      palette.detailHolo
+      palette.detailHolo,
+      'gold'
     );
     forearmBlade.position.set(side * 0.058, -0.145, 0.006);
     forearmBlade.rotation.y = side * Math.PI * 0.5;
@@ -1472,7 +1883,8 @@ export function buildMark85SuitGroup(
         dome: 0.006,
         cornerRoundness: 4.6,
       }),
-      palette.primaryHolo
+      palette.primaryHolo,
+      'red'
     );
     const dorsalKnuckle = addPart(
       fistGroup,
@@ -1484,7 +1896,8 @@ export function buildMark85SuitGroup(
         dome: 0.008,
         cornerRoundness: 5.0,
       }),
-      palette.detailHolo
+      palette.detailHolo,
+      'gunmetal'
     );
     dorsalKnuckle.position.set(0, 0.004, -0.020);
 
@@ -1529,10 +1942,11 @@ export function buildMark85SuitGroup(
       ],
       palette.innerHolo,
       36,
-      18
+      18,
+      'gunmetal'
     );
 
-    // Muscular Sculpted Thigh Armor Shell (starts cleanly at hip crease!)
+    // Muscular Sculpted Thigh Armor Shell (gold outer thigh matching Mark 85 reference)
     addOrientedLimb(
       root,
       [side * 0.122, 0.068, 0.008],
@@ -1545,7 +1959,8 @@ export function buildMark85SuitGroup(
       ],
       palette.primaryHolo,
       44,
-      24
+      24,
+      'gold'
     );
 
     // Sweeping Outer Thigh Trim Panel
@@ -1564,14 +1979,16 @@ export function buildMark85SuitGroup(
         skewX: side * -0.012,
         cornerRoundness: 5.0,
       }),
-      palette.detailHolo
+      palette.detailHolo,
+      'red'
     );
     thighTrim.position.set(side * 0.214, -0.185, 0.022);
     thighTrim.rotation.y = side * Math.PI * 0.44;
     thighTrim.rotation.z = side * 0.08;
+    registerExplodePart(handles, thighTrim, side * 0.16, 0, 0.04);
 
     // Articulated Mechanical Knee Hinge + Overlapping Diamond Knee Armor
-    const kneeHinge = addPart(root, new THREE.CylinderGeometry(0.058, 0.058, 0.124, 24), palette.innerHolo);
+    const kneeHinge = addPart(root, new THREE.CylinderGeometry(0.058, 0.058, 0.124, 24), palette.innerHolo, 'gunmetal');
     kneeHinge.rotation.z = Math.PI / 2;
     kneeHinge.position.set(side * 0.168, -0.465, 0.012);
 
@@ -1589,9 +2006,11 @@ export function buildMark85SuitGroup(
         taperBottom: 0.72,
         cornerRoundness: 5.0,
       }),
-      palette.detailHolo
+      palette.detailHolo,
+      'red'
     );
     knee.position.set(side * 0.168, -0.462, 0.084);
+    registerExplodePart(handles, knee, side * 0.02, 0.02, 0.16);
 
     // Lower-Leg Inner Frame & Sculpted Shin/Calf Greave
     addOrientedLimb(
@@ -1605,7 +2024,8 @@ export function buildMark85SuitGroup(
       ],
       palette.innerHolo,
       36,
-      18
+      18,
+      'gunmetal'
     );
 
     addOrientedLimb(
@@ -1620,7 +2040,8 @@ export function buildMark85SuitGroup(
       ],
       palette.primaryHolo,
       44,
-      24
+      24,
+      'red'
     );
 
     const shinCrest = addPart(
@@ -1637,10 +2058,12 @@ export function buildMark85SuitGroup(
         taperBottom: 0.62,
         cornerRoundness: 5.2,
       }),
-      palette.detailHolo
+      palette.detailHolo,
+      'gold'
     );
     shinCrest.position.set(side * 0.179, -0.715, 0.092);
     shinCrest.rotation.x = 0.05;
+    registerExplodePart(handles, shinCrest, side * 0.02, -0.02, 0.16);
 
     const calfPod = addPart(
       root,
@@ -1655,9 +2078,11 @@ export function buildMark85SuitGroup(
         taperBottom: 0.72,
         cornerRoundness: 4.8,
       }),
-      palette.detailHolo
+      palette.detailHolo,
+      'gunmetal'
     );
     calfPod.position.set(side * 0.180, -0.665, -0.076);
+    registerExplodePart(handles, calfPod, side * 0.04, -0.02, -0.14);
 
     // Sculpted Ankle Bridge + Contoured Grounded Boot (proper size & silhouette!)
     addOrientedLimb(
@@ -1671,7 +2096,8 @@ export function buildMark85SuitGroup(
       ],
       palette.primaryHolo,
       36,
-      16
+      16,
+      'red'
     );
 
     const heelCup = addPart(
@@ -1685,7 +2111,8 @@ export function buildMark85SuitGroup(
         32,
         12
       ),
-      palette.primaryHolo
+      palette.primaryHolo,
+      'red'
     );
     heelCup.position.set(side * 0.192, -1.058, -0.010);
 
@@ -1703,7 +2130,8 @@ export function buildMark85SuitGroup(
         taperBottom: 0.74,
         cornerRoundness: 4.8,
       }),
-      palette.detailHolo
+      palette.detailHolo,
+      'gold'
     );
     toeArmor.rotation.x = -Math.PI * 0.34;
     toeArmor.position.set(side * 0.194, -1.056, 0.140);
@@ -1778,6 +2206,7 @@ export function buildMark85HandGroup(
       palette.detailHolo
     );
     cuff.position.set(0, cy, czFront);
+    registerExplodePart(handles, cuff, 0, 0, 0.16);
 
     const dorsalCuff = addPart(
       root,
@@ -1796,6 +2225,7 @@ export function buildMark85HandGroup(
       palette.detailHolo
     );
     dorsalCuff.position.set(0, cy, czBack);
+    registerExplodePart(handles, dorsalCuff, 0, 0, -0.16);
   }
 
   // Sculpted Palm + Dorsal Hand Shield
@@ -1831,6 +2261,7 @@ export function buildMark85HandGroup(
     palette.detailHolo
   );
   dorsalHandShield.position.set(0, -0.08, -0.094);
+  registerExplodePart(handles, dorsalHandShield, 0, 0, -0.18);
 
   const knuckleBar = addPart(
     root,
@@ -1849,6 +2280,7 @@ export function buildMark85HandGroup(
     palette.detailHolo
   );
   knuckleBar.position.set(0, 0.105, 0.072);
+  registerExplodePart(handles, knuckleBar, 0, 0.08, 0.14);
 
   // Recessed Circular Palm Repulsor Housing + Glowing Core (proudly flush at z=0.092..0.115)
   const bezelProfile = [
@@ -1863,14 +2295,27 @@ export function buildMark85HandGroup(
   const palmBezel = addPart(root, new THREE.LatheGeometry(bezelProfile, 48), palette.detailHolo);
   palmBezel.rotation.x = Math.PI / 2;
   palmBezel.position.set(0, -0.105, 0.088);
+  registerExplodePart(handles, palmBezel, 0, 0, 0.22);
 
   const emitterCore = addPart(root, new THREE.CylinderGeometry(0.070, 0.070, 0.016, 36), palette.reactorCore);
   emitterCore.rotation.x = Math.PI / 2;
   emitterCore.position.set(0, -0.105, 0.112);
+  registerExplodePart(handles, emitterCore, 0, 0, 0.12);
   addGlowHalo(root, palette, 0, -0.105, 0.140, 0.44);
+
+  // Internal Forearm Capacitor Conduits & Palm Energy Prism (revealed inside gauntlet dive)
+  const palmInnerPrism = addPart(root, new THREE.OctahedronGeometry(0.056, 1), palette.reactorCore);
+  palmInnerPrism.position.set(0, -0.105, 0.02);
+  handles.holoReticles.push(palmInnerPrism);
+
+  for (const cSide of [-1, 1] as const) {
+    const forearmConduit = addPart(root, new THREE.CylinderGeometry(0.018, 0.022, 0.66, 14), palette.coilHolo);
+    forearmConduit.position.set(cSide * 0.068, -0.54, 0.01);
+  }
 
   const emitterRing = addPart(root, new THREE.TorusGeometry(0.088, 0.008, 12, 36), palette.reactorCore);
   emitterRing.position.set(0, -0.105, 0.115);
+  registerExplodePart(handles, emitterRing, 0, 0, 0.28);
   handles.reactorRings.push(palmBezel);
 
   // Five Naturally Fanned & Gently Cupped Repulsor Fingers (matching images__4__936913d4!)
@@ -1999,6 +2444,7 @@ export function buildMark85BootsGroup(
     lateralThighWing.position.set(side * 0.156, 0.74, 0.018);
     lateralThighWing.rotation.y = side * Math.PI * 0.44;
     lateralThighWing.rotation.z = side * 0.06;
+    registerExplodePart(handles, lateralThighWing, side * 0.18, 0.04, 0.02);
 
     // 2. Articulated 3-Piece Knee System + Lateral Patella Wings + Rear Popliteal Hydraulics
     const kneeHinge = addPart(boot, new THREE.CylinderGeometry(0.112, 0.112, 0.232, 28), palette.innerHolo);
@@ -2026,6 +2472,7 @@ export function buildMark85BootsGroup(
       palette.detailHolo
     );
     kneeCrest.position.set(0, 0.592, 0.144);
+    registerExplodePart(handles, kneeCrest, 0, 0.04, 0.22);
 
     for (const pSide of [-1, 1] as const) {
       const patellaWing = addPart(
@@ -2045,6 +2492,7 @@ export function buildMark85BootsGroup(
       );
       patellaWing.position.set(pSide * 0.120, 0.580, 0.062);
       patellaWing.rotation.y = pSide * 0.90;
+      registerExplodePart(handles, patellaWing, pSide * 0.14, 0.02, 0.08);
 
       // Rear Upper Knee Hydraulic Piston Rods (8ef9ba85 back view)
       const kneeRod = addPart(boot, new THREE.CylinderGeometry(0.016, 0.016, 0.16, 16), palette.chromeHolo);
@@ -2100,6 +2548,7 @@ export function buildMark85BootsGroup(
     );
     upperShinCollar.position.set(0, 0.452, 0.138);
     upperShinCollar.rotation.x = 0.06;
+    registerExplodePart(handles, upperShinCollar, 0, 0.02, 0.16);
 
     const shinBlade = addPart(
       boot,
@@ -2118,6 +2567,7 @@ export function buildMark85BootsGroup(
       palette.detailHolo
     );
     shinBlade.position.set(0, 0.222, 0.160);
+    registerExplodePart(handles, shinBlade, 0, 0, 0.22);
 
     // Sweeping Diagonal Lateral Shin Strakes (iconic Mark 45 contour accents!)
     for (const sSide of [-1, 1] as const) {
@@ -2141,6 +2591,7 @@ export function buildMark85BootsGroup(
       lateralStrake.position.set(sSide * 0.132, 0.22, 0.054);
       lateralStrake.rotation.y = sSide * 1.12;
       lateralStrake.rotation.x = 0.24;
+      registerExplodePart(handles, lateralStrake, sSide * 0.16, 0, 0.04);
     }
 
     // 4. Rear Split Calf Airbrakes & Dual Achilles Hydraulic Pistons (8ef9ba85 back view)
@@ -2163,6 +2614,7 @@ export function buildMark85BootsGroup(
       );
       calfPod.position.set(cSide * 0.068, 0.29, -0.148);
       calfPod.rotation.y = cSide * -0.26;
+      registerExplodePart(handles, calfPod, cSide * 0.10, 0, -0.16);
 
       const calfTrim = addPart(
         boot,
@@ -2180,6 +2632,7 @@ export function buildMark85BootsGroup(
       );
       calfTrim.position.set(cSide * 0.074, 0.30, -0.174);
       calfTrim.rotation.y = cSide * -0.26;
+      registerExplodePart(handles, calfTrim, cSide * 0.12, 0, -0.22);
 
       // Dual Achilles Damper Sleeves + Chrome Actuator Rods
       const damperSleeve = addPart(boot, new THREE.CylinderGeometry(0.020, 0.018, 0.15, 18), palette.innerHolo);
@@ -2208,6 +2661,7 @@ export function buildMark85BootsGroup(
       );
       ankleFin.position.set(cSide * 0.114, -0.045, -0.024);
       ankleFin.rotation.y = cSide * -0.24;
+      registerExplodePart(handles, ankleFin, cSide * 0.14, -0.02, 0);
     }
 
     // 5. Articulated Multi-Segment Foot: Ankle Collar + 3 Overlapping Instep Scales + Split Toe Box + Heel Spur
@@ -2229,6 +2683,7 @@ export function buildMark85BootsGroup(
     );
     ankleCollar.position.set(0, -0.048, 0.106);
     ankleCollar.rotation.x = -0.44;
+    registerExplodePart(handles, ankleCollar, 0, 0.05, 0.14);
 
     // Slimmer Inner Foot Bridge Core tucked UNDER the overlapping armor scales
     addOrientedLimb(
@@ -2246,7 +2701,7 @@ export function buildMark85BootsGroup(
     );
 
     // 3 Overlapping Articulated Instep Armor Scales sitting PROUDLY on dorsal foot bridge
-    const instepScales: Array<{ y: number; z: number; rx: number; w: number; h: number; mat: THREE.MeshPhysicalMaterial }> = [
+    const instepScales: Array<{ y: number; z: number; rx: number; w: number; h: number; mat: THREE.Material }> = [
       { y: -0.092, z: 0.128, rx: -0.68, w: 0.210, h: 0.102, mat: palette.primaryHolo },
       { y: -0.140, z: 0.184, rx: -0.84, w: 0.200, h: 0.098, mat: palette.detailHolo },
       { y: -0.188, z: 0.238, rx: -0.98, w: 0.190, h: 0.094, mat: palette.primaryHolo },
@@ -2270,6 +2725,7 @@ export function buildMark85BootsGroup(
       );
       scalePlate.position.set(0, sc.y, sc.z);
       scalePlate.rotation.x = sc.rx;
+      registerExplodePart(handles, scalePlate, 0, 0.09, 0.12);
     }
 
     // Sculpted Heel Cup + Rear Heel Spur Blade
@@ -2383,6 +2839,25 @@ export function buildMark85BootsGroup(
       );
       coreDisk.position.set(0, -0.338, tz);
       handles.reactorRings.push(bell);
+    }
+
+    // Internal Flight Turbine Shaft & Thrust Chamber Core (revealed inside boot dive)
+    const innerTurbineShaft = addPart(
+      boot,
+      new THREE.CylinderGeometry(0.026, 0.032, 0.56, 18),
+      palette.reactorCore
+    );
+    innerTurbineShaft.position.set(0, 0.18, -0.01);
+
+    for (let tr = 0; tr < 3; tr++) {
+      const turbineRing = addPart(
+        boot,
+        new THREE.TorusGeometry(0.068 - tr * 0.008, 0.009, 10, 24),
+        palette.coilHolo
+      );
+      turbineRing.rotation.x = Math.PI / 2;
+      turbineRing.position.set(0, 0.34 - tr * 0.18, -0.01);
+      handles.reactorRings.push(turbineRing);
     }
   };
 
@@ -2545,6 +3020,7 @@ export function buildMark85ArcReactorGroup(
     }
 
     reactorHead.add(coilWrap);
+    registerExplodePart(handles, coilWrap, Math.cos(ang) * 0.16, Math.sin(ang) * 0.16, 0.06);
   }
 
   const statorProfile = [
@@ -2557,6 +3033,7 @@ export function buildMark85ArcReactorGroup(
   const statorCollar = addPart(reactorHead, new THREE.LatheGeometry(statorProfile, 48), palette.innerHolo);
   statorCollar.rotation.x = Math.PI / 2;
   statorCollar.position.z = 0.076;
+  registerExplodePart(handles, statorCollar, 0, 0, 0.12);
 
   const turbineGroup = new THREE.Group();
   turbineGroup.position.z = 0.078;
@@ -2571,12 +3048,13 @@ export function buildMark85ArcReactorGroup(
     vane.rotation.y = 0.35;
   }
   handles.reactorRings.push(turbineGroup);
+  registerExplodePart(handles, turbineGroup, 0, 0, 0.24);
 
   for (let b = 0; b < 3; b++) {
     const ba = (b / 3) * Math.PI * 2 + Math.PI / 2;
     const bx = Math.cos(ba);
     const by = Math.sin(ba);
-    addPart(
+    const strut = addPart(
       reactorHead,
       createSculptedSpineLimbGeometry(
         [
@@ -2590,6 +3068,7 @@ export function buildMark85ArcReactorGroup(
       ),
       palette.detailHolo
     );
+    registerExplodePart(handles, strut, bx * 0.08, by * 0.08, 0.34);
 
     const boltCap = addPart(
       reactorHead,
@@ -2598,6 +3077,7 @@ export function buildMark85ArcReactorGroup(
     );
     boltCap.rotation.x = Math.PI / 2;
     boltCap.position.set(bx * 0.325, by * 0.325, 0.110);
+    registerExplodePart(handles, boltCap, bx * 0.08, by * 0.08, 0.42);
   }
 
   const innerBezelRing = addPart(
@@ -2606,6 +3086,7 @@ export function buildMark85ArcReactorGroup(
     palette.reactorCore
   );
   innerBezelRing.position.z = 0.096;
+  registerExplodePart(handles, innerBezelRing, 0, 0, 0.36);
 
   const recessedCoreBacking = addPart(
     reactorHead,
@@ -2634,6 +3115,7 @@ export function buildMark85ArcReactorGroup(
     );
     bar.position.set(Math.cos(ta) * 0.144, Math.sin(ta) * 0.144, 0.096);
     bar.rotation.z = ta - Math.PI / 2;
+    registerExplodePart(handles, bar, Math.cos(ta) * 0.06, Math.sin(ta) * 0.06, 0.38);
   }
 
   const triCoreGeo = new THREE.ExtrudeGeometry(createInvertedTriangleShape(0.118), {
@@ -2647,7 +3129,479 @@ export function buildMark85ArcReactorGroup(
   triCoreGeo.center();
   const triCore = addPart(reactorHead, triCoreGeo, palette.reactorCore);
   triCore.position.z = 0.098;
+  registerExplodePart(handles, triCore, 0, 0, 0.48);
   addGlowHalo(reactorHead, palette, 0, 0, 0.135, 0.56);
 
   return root;
 }
+
+export interface StarkHoloPedestalHandles {
+  group: THREE.Group;
+  outerSegRing: THREE.Group;
+  innerTickRing: THREE.Group;
+  schematicBadge: THREE.Group;
+  pulseRing: THREE.Mesh;
+}
+
+function createPedestalDialTexture(): THREE.CanvasTexture | null {
+  if (typeof document === 'undefined') return null;
+  const size = 512;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+
+  const c = size / 2;
+  ctx.clearRect(0, 0, size, size);
+
+  // Soft radial cyan pool in center
+  const glow = ctx.createRadialGradient(c, c, 8, c, c, c * 0.96);
+  glow.addColorStop(0, 'rgba(125, 211, 252, 0.34)');
+  glow.addColorStop(0.32, 'rgba(14, 165, 233, 0.16)');
+  glow.addColorStop(0.72, 'rgba(2, 132, 199, 0.05)');
+  glow.addColorStop(1, 'rgba(2, 132, 199, 0.0)');
+  ctx.fillStyle = glow;
+  ctx.beginPath();
+  ctx.arc(c, c, c * 0.98, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Concentric fine rings
+  const ringRadii = [0.28, 0.44, 0.62, 0.78, 0.91];
+  ringRadii.forEach((rn, idx) => {
+    ctx.strokeStyle = idx === 3 ? 'rgba(186, 230, 253, 0.65)' : 'rgba(56, 189, 248, 0.36)';
+    ctx.lineWidth = idx === 3 ? 2.2 : 1.3;
+    ctx.beginPath();
+    ctx.arc(c, c, c * rn, 0, Math.PI * 2);
+    ctx.stroke();
+  });
+
+  // Precision degree tick marks around outer band
+  for (let i = 0; i < 72; i++) {
+    const a = (i / 72) * Math.PI * 2;
+    const isMajor = i % 6 === 0;
+    const isMid = i % 3 === 0;
+    const r0 = c * (isMajor ? 0.72 : isMid ? 0.75 : 0.77);
+    const r1 = c * 0.82;
+    ctx.strokeStyle = isMajor ? 'rgba(224, 242, 254, 0.82)' : 'rgba(56, 189, 248, 0.42)';
+    ctx.lineWidth = isMajor ? 2.0 : 1.0;
+    ctx.beginPath();
+    ctx.moveTo(c + Math.cos(a) * r0, c + Math.sin(a) * r0);
+    ctx.lineTo(c + Math.cos(a) * r1, c + Math.sin(a) * r1);
+    ctx.stroke();
+  }
+
+  // Crosshair cardinal axes
+  for (let k = 0; k < 4; k++) {
+    const a = (k * Math.PI) / 2;
+    ctx.strokeStyle = 'rgba(125, 211, 252, 0.45)';
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.moveTo(c + Math.cos(a) * c * 0.16, c + Math.sin(a) * c * 0.16);
+    ctx.lineTo(c + Math.cos(a) * c * 0.62, c + Math.sin(a) * c * 0.62);
+    ctx.stroke();
+  }
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 4;
+  return tex;
+}
+
+const PROJECTION_CONE_VERT = /* glsl */ `
+  varying vec2 vUv;
+  varying vec3 vNormal;
+  varying vec3 vViewPos;
+  void main() {
+    vUv = uv;
+    vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+    vViewPos = -mvPos.xyz;
+    vNormal = normalize(normalMatrix * normal);
+    gl_Position = projectionMatrix * mvPos;
+  }
+`;
+
+const PROJECTION_CONE_FRAG = /* glsl */ `
+  varying vec2 vUv;
+  varying vec3 vNormal;
+  varying vec3 vViewPos;
+  void main() {
+    float verticalFade = pow(1.0 - vUv.y, 1.85) * smoothstep(0.0, 0.08, vUv.y);
+    float facing = abs(dot(normalize(vNormal), normalize(vViewPos)));
+    float streak = 0.72 + 0.28 * pow(0.5 + 0.5 * sin(vUv.x * 37.69911), 2.0);
+    float alpha = verticalFade * (0.045 + (1.0 - facing) * 0.065) * streak;
+    vec3 col = mix(vec3(0.08, 0.52, 0.96), vec3(0.62, 0.92, 1.0), 1.0 - vUv.y);
+    gl_FragColor = vec4(col, alpha);
+  }
+`;
+
+let sharedPedestalDialTex: THREE.CanvasTexture | null = null;
+function getSharedPedestalDialTexture(): THREE.CanvasTexture | null {
+  if (!sharedPedestalDialTex) {
+    sharedPedestalDialTex = createPedestalDialTexture();
+  }
+  return sharedPedestalDialTex;
+}
+
+/**
+ * Stark Industries Luminous Hologram Projection Pedestal:
+ * Procedural radial calibration dial, volumetric light cone, segmented bright ice-cyan arc emitters,
+ * radial calibration ticks, hair-thin vertical projection beams, floating telemetry micro-particles,
+ * and a floating wireframe schematic emblem beside the unit.
+ */
+export function buildStarkHoloPedestalGroup(
+  radius: number,
+  beamHeight: number,
+  schematicKind: 'suit' | 'hand' | 'boots' | 'reactor'
+): StarkHoloPedestalHandles {
+  const group = new THREE.Group();
+
+  const arcBrightMat = new THREE.MeshBasicMaterial({
+    color: 0xe0f2fe,
+    transparent: true,
+    opacity: 0.92,
+    side: THREE.DoubleSide,
+    depthWrite: false,
+  });
+  const arcCyanMat = new THREE.MeshBasicMaterial({
+    color: 0x38bdf8,
+    transparent: true,
+    opacity: 0.68,
+    side: THREE.DoubleSide,
+    depthWrite: false,
+  });
+  const reflectMat = new THREE.MeshBasicMaterial({
+    color: 0x0284c7,
+    transparent: true,
+    opacity: 0.22,
+    side: THREE.DoubleSide,
+    depthWrite: false,
+  });
+
+  // Procedural holographic radial dial disc beneath the unit
+  const dialTex = getSharedPedestalDialTexture();
+  if (dialTex) {
+    const dialDisc = new THREE.Mesh(
+      new THREE.CircleGeometry(radius * 1.18, 56),
+      new THREE.MeshBasicMaterial({
+        map: dialTex,
+        transparent: true,
+        opacity: 0.95,
+        side: THREE.DoubleSide,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      })
+    );
+    dialDisc.rotation.x = -Math.PI / 2;
+    dialDisc.position.y = -0.004;
+    group.add(dialDisc);
+  }
+
+  // Subtle volumetric rising projection light cone
+  const coneGeo = new THREE.CylinderGeometry(radius * 1.06, radius * 0.72, beamHeight * 0.85, 32, 1, true);
+  const coneMesh = new THREE.Mesh(
+    coneGeo,
+    new THREE.ShaderMaterial({
+      vertexShader: PROJECTION_CONE_VERT,
+      fragmentShader: PROJECTION_CONE_FRAG,
+      transparent: true,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      blending: THREE.AdditiveBlending,
+    })
+  );
+  coneMesh.position.y = beamHeight * 0.425;
+  group.add(coneMesh);
+
+  // Outer segmented Stark emitter ring
+  const outerSegRing = new THREE.Group();
+  const segCount = 12;
+  const stepAngle = (Math.PI * 2) / segCount;
+  for (let i = 0; i < segCount; i++) {
+    const startAngle = i * stepAngle + 0.045;
+    const lenAngle = stepAngle - 0.11;
+    const segMesh = new THREE.Mesh(
+      new THREE.RingGeometry(radius * 0.91, radius * 0.99, 10, 1, startAngle, lenAngle),
+      i % 2 === 0 ? arcBrightMat : arcCyanMat
+    );
+    segMesh.rotation.x = -Math.PI / 2;
+    outerSegRing.add(segMesh);
+  }
+  const outerHairline = new THREE.Mesh(
+    new THREE.RingGeometry(radius * 1.03, radius * 1.045, 64),
+    arcCyanMat
+  );
+  outerHairline.rotation.x = -Math.PI / 2;
+  outerSegRing.add(outerHairline);
+  group.add(outerSegRing);
+
+  // Inner dashed calibration tick ring
+  const innerTickRing = new THREE.Group();
+  const tickPts: number[] = [];
+  const tickCount = 36;
+  for (let i = 0; i < tickCount; i++) {
+    const a = (i / tickCount) * Math.PI * 2;
+    const r0 = radius * 0.72;
+    const r1 = i % 3 === 0 ? radius * 0.84 : radius * 0.78;
+    tickPts.push(Math.cos(a) * r0, 0.002, Math.sin(a) * r0, Math.cos(a) * r1, 0.002, Math.sin(a) * r1);
+  }
+  const tickGeo = new THREE.BufferGeometry();
+  tickGeo.setAttribute('position', new THREE.Float32BufferAttribute(tickPts, 3));
+  innerTickRing.add(
+    new THREE.LineSegments(
+      tickGeo,
+      new THREE.LineBasicMaterial({
+        color: 0x7dd3fc,
+        transparent: true,
+        opacity: 0.72,
+        depthWrite: false,
+      })
+    )
+  );
+  const innerCoreRing = new THREE.Mesh(
+    new THREE.RingGeometry(radius * 0.56, radius * 0.578, 48),
+    arcCyanMat
+  );
+  innerCoreRing.rotation.x = -Math.PI / 2;
+  innerTickRing.add(innerCoreRing);
+  group.add(innerTickRing);
+
+  // Subtle floating telemetry micro-particles hovering around the projection column
+  const dustCount = 24;
+  const dustPos = new Float32Array(dustCount * 3);
+  for (let d = 0; d < dustCount; d++) {
+    const a = (d / dustCount) * Math.PI * 2 + (d % 3) * 0.37;
+    const dr = radius * (0.52 + ((d * 19) % 10) * 0.055);
+    const dy = 0.08 + ((d * 37) % 100) * 0.01 * (beamHeight * 0.78);
+    dustPos[d * 3] = Math.cos(a) * dr;
+    dustPos[d * 3 + 1] = dy;
+    dustPos[d * 3 + 2] = Math.sin(a) * dr;
+  }
+  const dustGeo = new THREE.BufferGeometry();
+  dustGeo.setAttribute('position', new THREE.BufferAttribute(dustPos, 3));
+  innerTickRing.add(
+    new THREE.Points(
+      dustGeo,
+      new THREE.PointsMaterial({
+        color: 0xbae6fd,
+        size: 0.022,
+        transparent: true,
+        opacity: 0.55,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      })
+    )
+  );
+
+  // Reflection ring beneath base
+  const reflectRing = new THREE.Mesh(
+    new THREE.RingGeometry(radius * 0.85, radius * 1.12, 56),
+    reflectMat
+  );
+  reflectRing.rotation.x = -Math.PI / 2;
+  reflectRing.position.y = -0.055;
+  group.add(reflectRing);
+
+  // Pulse expansion ring
+  const pulseRing = new THREE.Mesh(
+    new THREE.RingGeometry(radius * 0.86, radius * 0.90, 56),
+    arcBrightMat.clone()
+  );
+  pulseRing.rotation.x = -Math.PI / 2;
+  pulseRing.visible = false;
+  group.add(pulseRing);
+
+  // Hair-thin vertical holographic projection beams rising beside the unit
+  const beamPts: number[] = [];
+  for (let b = 0; b < 4; b++) {
+    const ba = b * (Math.PI / 2) + Math.PI / 4;
+    const bx = Math.cos(ba) * radius * 0.96;
+    const bz = Math.sin(ba) * radius * 0.96;
+    beamPts.push(bx, 0, bz, bx, beamHeight, bz);
+  }
+  const beamGeo = new THREE.BufferGeometry();
+  beamGeo.setAttribute('position', new THREE.Float32BufferAttribute(beamPts, 3));
+  const beamLines = new THREE.LineSegments(
+    beamGeo,
+    new THREE.LineBasicMaterial({
+      color: 0x38bdf8,
+      transparent: true,
+      opacity: 0.28,
+      depthWrite: false,
+    })
+  );
+  group.add(beamLines);
+
+  // Floating rotating wireframe schematic badge right beside the unit
+  const schematicBadge = new THREE.Group();
+  schematicBadge.position.set(radius * 0.92, beamHeight * 0.56, 0.08);
+  const badgeMat = new THREE.LineBasicMaterial({
+    color: 0xc2f2ff,
+    transparent: true,
+    opacity: 0.85,
+    depthWrite: false,
+  });
+
+  let badgeGeo: THREE.BufferGeometry;
+  if (schematicKind === 'reactor') {
+    badgeGeo = new THREE.OctahedronGeometry(0.11, 0);
+  } else if (schematicKind === 'hand') {
+    badgeGeo = new THREE.TorusGeometry(0.095, 0.022, 6, 12);
+  } else if (schematicKind === 'boots') {
+    badgeGeo = new THREE.ConeGeometry(0.085, 0.17, 6);
+  } else {
+    badgeGeo = new THREE.CylinderGeometry(0.075, 0.055, 0.17, 6);
+  }
+  const badgeEdges = new THREE.EdgesGeometry(badgeGeo, 12);
+  badgeGeo.dispose();
+  schematicBadge.add(new THREE.LineSegments(badgeEdges, badgeMat));
+
+  const badgeHaloRing = new THREE.Mesh(
+    new THREE.RingGeometry(0.125, 0.138, 24),
+    arcCyanMat
+  );
+  schematicBadge.add(badgeHaloRing);
+  group.add(schematicBadge);
+
+  return {
+    group,
+    outerSegRing,
+    innerTickRing,
+    schematicBadge,
+    pulseRing,
+  };
+}
+
+const WORKBENCH_GRID_VERT = /* glsl */ `
+  varying vec2 vWorldXZ;
+  void main() {
+    vec4 wp = modelMatrix * vec4(position, 1.0);
+    vWorldXZ = wp.xz;
+    gl_Position = projectionMatrix * viewMatrix * wp;
+  }
+`;
+
+const WORKBENCH_GRID_FRAG = /* glsl */ `
+  varying vec2 vWorldXZ;
+  void main() {
+    vec2 cell = abs(fract(vWorldXZ / 0.34 - 0.5) - 0.5) / 0.34;
+    float line = 1.0 - min(min(cell.x, cell.y) * 18.0, 1.0);
+    vec2 fineCell = abs(fract(vWorldXZ / 0.085 - 0.5) - 0.5) / 0.085;
+    float fineLine = (1.0 - min(min(fineCell.x, fineCell.y) * 28.0, 1.0)) * 0.22;
+    float dist = length(vWorldXZ * vec2(0.75, 1.05));
+    float radialFade = smoothstep(3.4, 0.5, dist);
+    float centerGlow = exp(-dist * dist * 0.35) * 0.10;
+    float alpha = clamp((line * 0.28 + fineLine * 0.14 + centerGlow) * radialFade, 0.0, 0.42);
+    vec3 col = mix(vec3(0.06, 0.42, 0.92), vec3(0.45, 0.88, 1.0), line * 0.75);
+    gl_FragColor = vec4(col, alpha);
+  }
+`;
+
+/**
+ * Stark Workbench Dark HUD Floor Grid + Corner Bracket Markers for Multi-Unit Arsenal View
+ */
+export function buildStarkWorkbenchFloorGrid(): THREE.Group {
+  const root = new THREE.Group();
+
+  // Radial-fading holographic floor grid plane
+  const gridPlane = new THREE.Mesh(
+    new THREE.PlaneGeometry(8.6, 5.8),
+    new THREE.ShaderMaterial({
+      vertexShader: WORKBENCH_GRID_VERT,
+      fragmentShader: WORKBENCH_GRID_FRAG,
+      transparent: true,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      blending: THREE.AdditiveBlending,
+    })
+  );
+  gridPlane.rotation.x = -Math.PI / 2;
+  gridPlane.position.y = -0.002;
+  root.add(gridPlane);
+
+  const halfW = 3.8;
+  const halfD = 2.6;
+  // Crisp Stark perimeter frame & bright corner L-brackets
+  const cLen = 0.48;
+  const framePts: number[] = [
+    -halfW, 0.003, -halfD, halfW, 0.003, -halfD,
+    halfW, 0.003, -halfD, halfW, 0.003, halfD,
+    halfW, 0.003, halfD, -halfW, 0.003, halfD,
+    -halfW, 0.003, halfD, -halfW, 0.003, -halfD,
+  ];
+  const frameGeo = new THREE.BufferGeometry();
+  frameGeo.setAttribute('position', new THREE.Float32BufferAttribute(framePts, 3));
+  root.add(
+    new THREE.LineSegments(
+      frameGeo,
+      new THREE.LineBasicMaterial({
+        color: 0x38bdf8,
+        transparent: true,
+        opacity: 0.28,
+        depthWrite: false,
+      })
+    )
+  );
+
+  const bracketPts: number[] = [
+    -halfW, 0.006, -halfD, -halfW + cLen, 0.006, -halfD,
+    -halfW, 0.006, -halfD, -halfW, 0.006, -halfD + cLen,
+    halfW, 0.006, -halfD, halfW - cLen, 0.006, -halfD,
+    halfW, 0.006, -halfD, halfW, 0.006, -halfD + cLen,
+    -halfW, 0.006, halfD, -halfW + cLen, 0.006, halfD,
+    -halfW, 0.006, halfD, -halfW, 0.006, halfD - cLen,
+    halfW, 0.006, halfD, halfW - cLen, 0.006, halfD,
+    halfW, 0.006, halfD, halfW, 0.006, halfD - cLen,
+  ];
+  const bracketGeo = new THREE.BufferGeometry();
+  bracketGeo.setAttribute('position', new THREE.Float32BufferAttribute(bracketPts, 3));
+  root.add(
+    new THREE.LineSegments(
+      bracketGeo,
+      new THREE.LineBasicMaterial({
+        color: 0xbae6fd,
+        transparent: true,
+        opacity: 0.72,
+        depthWrite: false,
+      })
+    )
+  );
+
+  // Sleek background Stark telemetry CAD panels rising along rear workbench edge
+  const backPanelPts: number[] = [];
+  for (let p = 0; p < 3; p++) {
+    const px = (p - 1) * 2.15;
+    const pw = 0.90;
+    const py0 = 0.20;
+    const py1 = 1.68;
+    const pz = -2.28;
+    backPanelPts.push(
+      px - pw, py0, pz, px + pw, py0, pz,
+      px + pw, py0, pz, px + pw, py1, pz,
+      px + pw, py1, pz, px - pw, py1, pz,
+      px - pw, py1, pz, px - pw, py0, pz,
+      px - pw * 0.78, py1 - 0.16, pz, px + pw * 0.78, py1 - 0.16, pz,
+      px - pw * 0.78, py0 + 0.16, pz, px - pw * 0.2, py0 + 0.16, pz,
+      px + pw * 0.2, py0 + 0.16, pz, px + pw * 0.78, py0 + 0.16, pz,
+      // Center subtle crosshair ticks
+      px - 0.10, (py0 + py1) * 0.5, pz, px + 0.10, (py0 + py1) * 0.5, pz,
+      px, (py0 + py1) * 0.5 - 0.10, pz, px, (py0 + py1) * 0.5 + 0.10, pz
+    );
+  }
+  const backGeo = new THREE.BufferGeometry();
+  backGeo.setAttribute('position', new THREE.Float32BufferAttribute(backPanelPts, 3));
+  root.add(
+    new THREE.LineSegments(
+      backGeo,
+      new THREE.LineBasicMaterial({
+        color: 0x38bdf8,
+        transparent: true,
+        opacity: 0.26,
+        depthWrite: false,
+      })
+    )
+  );
+
+  return root;
+}
+
