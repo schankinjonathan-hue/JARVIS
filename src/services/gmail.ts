@@ -882,3 +882,135 @@ export const archiveEmail = async (messageId: string): Promise<void> => {
     throw await mapGmailErrorResponse(res, 'E-Mail konnte nicht archiviert werden');
   }
 };
+
+export const trashEmail = async (messageId: string): Promise<void> => {
+  const token = await getAccessToken();
+  if (!token) throw new GmailServiceError('NOT_AUTHENTICATED', 'Nicht authentifiziert.');
+
+  const res = await fetch(
+    `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(messageId)}/trash`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+    }
+  );
+  if (!res.ok && res.status !== 404) {
+    throw await mapGmailErrorResponse(res, 'E-Mail konnte nicht in den Papierkorb verschoben werden');
+  }
+};
+
+export const untrashEmail = async (messageId: string): Promise<void> => {
+  const token = await getAccessToken();
+  if (!token) throw new GmailServiceError('NOT_AUTHENTICATED', 'Nicht authentifiziert.');
+
+  const res = await fetch(
+    `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(messageId)}/untrash`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+      },
+    }
+  );
+  if (!res.ok) {
+    throw await mapGmailErrorResponse(res, 'E-Mail konnte nicht wiederhergestellt werden');
+  }
+};
+
+export function findMatchingEmails(
+  query: string,
+  emails: EmailMessage[],
+  opts?: {
+    emailId?: string;
+    sender?: string;
+    subject?: string;
+    category?: string;
+    unreadOnly?: boolean;
+    readOnly?: boolean;
+    bulk?: boolean;
+  }
+): EmailMessage[] {
+  if (!emails.length) return [];
+
+  if (opts?.emailId) {
+    const exact = emails.find((e) => e.id === opts.emailId);
+    if (exact) return [exact];
+  }
+
+  let pool = emails.slice();
+  if (opts?.unreadOnly) {
+    pool = pool.filter((e) => e.isUnread);
+  }
+  if (opts?.readOnly) {
+    pool = pool.filter((e) => !e.isUnread);
+  }
+  if (opts?.category) {
+    const cat = opts.category.toLowerCase();
+    const catMatches = pool.filter((e) => (e.category || '').toLowerCase() === cat);
+    if (catMatches.length > 0) {
+      pool = catMatches;
+    } else if (cat === 'newsletter') {
+      pool = pool.filter((e) =>
+        /newsletter|unsubscribe|abmelden|marketing|angebot|rabatt|deal|werbung/i.test(
+          `${e.subject} ${e.from} ${e.snippet}`
+        )
+      );
+    } else if (cat === 'spam') {
+      pool = pool.filter((e) =>
+        /spam|gewinn|lottery|werbung|promo/i.test(`${e.subject} ${e.from} ${e.snippet}`)
+      );
+    }
+  }
+
+  const rawSearch = [query, opts?.sender, opts?.subject].filter(Boolean).join(' ').trim().toLowerCase();
+  const explicitAddr = extractEmailAddress(rawSearch).toLowerCase();
+
+  if (explicitAddr) {
+    const byAddr = pool.filter(
+      (e) =>
+        e.from.toLowerCase().includes(explicitAddr) ||
+        e.to.toLowerCase().includes(explicitAddr) ||
+        extractEmailAddress(e.from).toLowerCase() === explicitAddr
+    );
+    if (byAddr.length > 0) {
+      return opts?.bulk ? byAddr : [byAddr[0]];
+    }
+  }
+
+  const cleanedTokens = rawSearch
+    .replace(
+      /(?:^|[\s,.;:!?])(?:lösch(?:e|en)?|loesch(?:e|en)?|entfern(?:e|en)?|archivier(?:e|en)?|papierkorb|alle|all|die|der|den|das|eine|einer|einem|letzte|neueste|aktuelle|e-?mails?|mails?|nachricht(?:en)?|von|an|mit|betreff|über|wegen|aus|dem|posteingang|bitte|mal|mir|sofort|gleich)(?=$|[\s,.;:!?])/gi,
+      ' '
+    )
+    .split(/\s+/)
+    .map((t) => t.trim())
+    .filter((t) => t.length >= 2);
+
+  if (cleanedTokens.length === 0) {
+    if (opts?.bulk && (opts.category || opts.unreadOnly || opts.readOnly)) {
+      return pool;
+    }
+    return pool.slice(0, 1);
+  }
+
+  const scored = pool
+    .map((e) => {
+      const haystack = `${e.senderName} ${e.from} ${e.to} ${e.subject} ${e.snippet}`.toLowerCase();
+      let score = 0;
+      for (const token of cleanedTokens) {
+        if (e.senderName.toLowerCase().includes(token)) score += 5;
+        else if (e.from.toLowerCase().includes(token)) score += 4;
+        else if (e.subject.toLowerCase().includes(token)) score += 3;
+        else if (haystack.includes(token)) score += 1;
+      }
+      return { email: e, score };
+    })
+    .filter((item) => item.score > 0)
+    .sort((a, b) => b.score - a.score);
+
+  if (scored.length === 0) return [];
+  if (opts?.bulk) return scored.map((s) => s.email);
+  return [scored[0].email];
+}

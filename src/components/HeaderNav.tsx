@@ -6,7 +6,10 @@ interface Props {
   onNewChat?: () => void;
 }
 
-export const HeaderNav: React.FC<Props> = ({ onOpenDrawer, onNewChat }) => {
+export const HeaderNav: React.FC<Props> = ({
+  onOpenDrawer,
+  onNewChat,
+}) => {
   return (
     <div className="fixed top-3 left-3 z-40 flex items-center gap-2">
       <button

@@ -16,6 +16,8 @@ import {
   MonitorOff,
   PhoneOff,
   RotateCcw,
+  Sparkles,
+  Sun,
   Trash2,
   X,
 } from 'lucide-react';
@@ -61,6 +63,13 @@ import {
   buildWeaponRifleGroup,
   buildWeaponSniperGroup,
 } from '../services/weaponsThreeModels';
+import { createMark85PbrTextures } from '../services/mark85Textures';
+import {
+  buildShowroomEnvironment,
+  createShowroomPostProcessing,
+  SHOWROOM_MOOD_PRESETS,
+  ShowroomLightingMood,
+} from '../services/showroomEffects';
 
 interface Props {
   isListening: boolean;
@@ -291,8 +300,14 @@ export const JarvisHologramCore: React.FC<Props> = ({
   const [activeViewPreset, setActiveViewPreset] = useState<'front' | 'side' | 'top' | 'inside'>('front');
   const [mark85FinishMode, setMark85FinishMode] = useState<Mark85ArmorFinishMode>('reference');
   const [showReferenceImage, setShowReferenceImage] = useState(false);
+  const [lightingMood, setLightingMood] = useState<ShowroomLightingMood>('studio');
+  const [bloomEnabled, setBloomEnabled] = useState(true);
   const mark85FinishModeRef = useRef<Mark85ArmorFinishMode>('reference');
   mark85FinishModeRef.current = mark85FinishMode;
+  const lightingMoodRef = useRef<ShowroomLightingMood>('studio');
+  lightingMoodRef.current = lightingMood;
+  const bloomEnabledRef = useRef(true);
+  bloomEnabledRef.current = bloomEnabled;
   const applyMark85FinishRef = useRef<((mode: Mark85ArmorFinishMode) => void) | null>(null);
 
   useEffect(() => {
@@ -989,7 +1004,7 @@ export const JarvisHologramCore: React.FC<Props> = ({
     try {
       renderer = new THREE.WebGLRenderer({
         antialias: !isSoftwareGl,
-        alpha: true,
+        alpha: false,
         powerPreference: 'high-performance',
       });
     } catch {
@@ -1000,8 +1015,11 @@ export const JarvisHologramCore: React.FC<Props> = ({
     setWebglUnavailable(false);
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.12;
-    renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2));
+    renderer.toneMappingExposure = 1.08;
+    const pixelRatio = isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2);
+    renderer.setPixelRatio(pixelRatio);
+    renderer.shadowMap.enabled = !isSoftwareGl;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     renderer.domElement.style.width = '100%';
     renderer.domElement.style.height = '100%';
     renderer.domElement.style.display = 'block';
@@ -1009,29 +1027,55 @@ export const JarvisHologramCore: React.FC<Props> = ({
     mount.appendChild(renderer.domElement);
 
     const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x020817);
     scene.fog = new THREE.FogExp2(0x020817, 0.032);
     const pmremGenerator = new THREE.PMREMGenerator(renderer);
     const envRT = pmremGenerator.fromScene(new RoomEnvironment(), 0.04);
     scene.environment = envRT.texture;
     pmremGenerator.dispose();
 
-    const ambientLight = new THREE.AmbientLight(0xcfe8ff, 0.55);
-    const hemiLight = new THREE.HemisphereLight(0xdbeafe, 0x111827, 0.95);
-    const keyLight = new THREE.DirectionalLight(0xfff4e0, 2.65);
-    keyLight.position.set(2.8, 3.6, 3.8);
-    const fillLight = new THREE.DirectionalLight(0x93c5fd, 0.85);
-    fillLight.position.set(-3.2, 1.4, 2.2);
-    const rimLight = new THREE.DirectionalLight(0x67e8f9, 1.65);
-    rimLight.position.set(-1.8, 2.6, -3.5);
+    const ambientLight = new THREE.AmbientLight(0xcbe2ff, 0.42);
+    const hemiLight = new THREE.HemisphereLight(0xd8ecff, 0x0f172a, 1.05);
+    const keyLight = new THREE.DirectionalLight(0xfff4e2, 2.95);
+    keyLight.position.set(3.2, 4.4, 3.8);
+    keyLight.castShadow = !isSoftwareGl;
+    keyLight.shadow.mapSize.set(2048, 2048);
+    keyLight.shadow.camera.near = 0.5;
+    keyLight.shadow.camera.far = 16;
+    keyLight.shadow.camera.left = -3.8;
+    keyLight.shadow.camera.right = 3.8;
+    keyLight.shadow.camera.top = 3.6;
+    keyLight.shadow.camera.bottom = -2.6;
+    keyLight.shadow.bias = -0.0004;
+    keyLight.shadow.normalBias = 0.025;
+    const fillLight = new THREE.DirectionalLight(0x8cc2ff, 0.95);
+    fillLight.position.set(-3.4, 1.6, 2.4);
+    const rimLight = new THREE.DirectionalLight(0x67e8f9, 2.1);
+    rimLight.position.set(-1.8, 2.8, -3.6);
     scene.add(ambientLight, hemiLight, keyLight, fillLight, rimLight);
+
+    const maxAniso = isSoftwareGl ? 1 : renderer.capabilities.getMaxAnisotropy();
+    const pbrTextures = createMark85PbrTextures(maxAniso);
+    const showroom = buildShowroomEnvironment(pbrTextures, isSoftwareGl, pixelRatio);
+    scene.add(showroom.group);
 
     const camera = new THREE.PerspectiveCamera(
       44,
       Math.max(1, mount.clientWidth) / Math.max(1, mount.clientHeight),
       0.025,
-      40
+      64
     );
     camera.position.set(0, 0.05, 3.65);
+
+    const postFx = !isSoftwareGl
+      ? createShowroomPostProcessing(
+          renderer,
+          scene,
+          camera,
+          Math.max(1, mount.clientWidth),
+          Math.max(1, mount.clientHeight)
+        )
+      : null;
 
     // 1. J.A.R.V.I.S. 3-Shell Dot-Sphere Group
     const sphereGroup = new THREE.Group();
@@ -1208,8 +1252,8 @@ export const JarvisHologramCore: React.FC<Props> = ({
     sphereGroup.add(ambientDust);
 
     // 2. Stark Translucent Holographic Mark 45/85 Models + Multi-Unit Workbench
-    const palette = createMark85Palette(null);
-    const mark85Finishes = createMark85FinishMaterials();
+    const palette = createMark85Palette(pbrTextures);
+    const mark85Finishes = createMark85FinishMaterials(pbrTextures);
     const animHandles: Mark85AnimatedHandles = {
       reactorRings: [],
       thrusterPlumes: [],
@@ -1222,7 +1266,7 @@ export const JarvisHologramCore: React.FC<Props> = ({
     scene.add(markStageGroup);
 
     const workbenchGrid = buildStarkWorkbenchFloorGrid();
-    workbenchGrid.position.set(0, -1.25, 0);
+    workbenchGrid.position.set(0, -1.242, 0);
     markStageGroup.add(workbenchGrid);
 
     const ironmanGroup = buildMark85SuitGroup(palette, animHandles);
@@ -1230,14 +1274,19 @@ export const JarvisHologramCore: React.FC<Props> = ({
     const bootsGroup = buildMark85BootsGroup(palette, animHandles);
     const reactorGroup = buildMark85ArcReactorGroup(palette, animHandles);
 
-    const applyFinishToIronMan = (mode: Mark85ArmorFinishMode) => {
-      applyMark85FinishMode(ironmanGroup, mode, mark85Finishes);
-      applyMark85FinishMode(handGroup, mode, mark85Finishes);
-      applyMark85FinishMode(bootsGroup, mode, mark85Finishes);
-      applyMark85FinishMode(reactorGroup, mode, mark85Finishes);
+    const enableShadowTree = (obj: THREE.Object3D) => {
+      if (isSoftwareGl) return;
+      obj.traverse((child) => {
+        if (child instanceof THREE.Mesh) {
+          child.castShadow = true;
+          child.receiveShadow = true;
+        }
+      });
     };
-    applyFinishToIronMan(mark85FinishModeRef.current);
-    applyMark85FinishRef.current = applyFinishToIronMan;
+    enableShadowTree(ironmanGroup);
+    enableShadowTree(handGroup);
+    enableShadowTree(bootsGroup);
+    enableShadowTree(reactorGroup);
 
     const suitPedestal = buildStarkHoloPedestalGroup(0.86, 2.28, 'suit');
     const bootsPedestal = buildStarkHoloPedestalGroup(0.70, 1.85, 'boots');
@@ -1350,7 +1399,7 @@ export const JarvisHologramCore: React.FC<Props> = ({
     scene.add(weaponsStageGroup);
 
     const weaponsFloorGrid = buildStarkWorkbenchFloorGrid();
-    weaponsFloorGrid.position.set(0, -1.25, 0);
+    weaponsFloorGrid.position.set(0, -1.242, 0);
     weaponsStageGroup.add(weaponsFloorGrid);
 
     const pistolGroup = buildWeaponPistolGroup(palette, animHandles);
@@ -1358,6 +1407,26 @@ export const JarvisHologramCore: React.FC<Props> = ({
     const bombGroup = buildWeaponBombGroup(palette, animHandles);
     const rifleGroup = buildWeaponRifleGroup(palette, animHandles);
     const grenadeGroup = buildWeaponGrenadeGroup(palette, animHandles);
+
+    enableShadowTree(pistolGroup);
+    enableShadowTree(sniperGroup);
+    enableShadowTree(bombGroup);
+    enableShadowTree(rifleGroup);
+    enableShadowTree(grenadeGroup);
+
+    const applyFinishToAll = (mode: Mark85ArmorFinishMode) => {
+      applyMark85FinishMode(ironmanGroup, mode, mark85Finishes, 'armor');
+      applyMark85FinishMode(handGroup, mode, mark85Finishes, 'armor');
+      applyMark85FinishMode(bootsGroup, mode, mark85Finishes, 'armor');
+      applyMark85FinishMode(reactorGroup, mode, mark85Finishes, 'armor');
+      applyMark85FinishMode(pistolGroup, mode, mark85Finishes, 'weapon');
+      applyMark85FinishMode(sniperGroup, mode, mark85Finishes, 'weapon');
+      applyMark85FinishMode(bombGroup, mode, mark85Finishes, 'weapon');
+      applyMark85FinishMode(rifleGroup, mode, mark85Finishes, 'weapon');
+      applyMark85FinishMode(grenadeGroup, mode, mark85Finishes, 'weapon');
+    };
+    applyFinishToAll(mark85FinishModeRef.current);
+    applyMark85FinishRef.current = applyFinishToAll;
 
     const pistolPedestal = buildStarkHoloPedestalGroup(0.60, 1.38, 'hand');
     const sniperPedestal = buildStarkHoloPedestalGroup(0.76, 1.52, 'suit');
@@ -1574,6 +1643,7 @@ export const JarvisHologramCore: React.FC<Props> = ({
       camera.aspect = w / h;
       camera.updateProjectionMatrix();
       renderer.setSize(w, h, false);
+      postFx?.setSize(w, h, pixelRatio);
     };
     updateSize();
     const resizeObs = new ResizeObserver(updateSize);
@@ -1698,6 +1768,23 @@ export const JarvisHologramCore: React.FC<Props> = ({
       markStageGroup.visible = !isSphere && !isWeaponsMode;
       weaponsStageGroup.visible = !isSphere && isWeaponsMode;
 
+      const currentMood = lightingMoodRef.current;
+      showroom.applyMood(
+        currentMood,
+        {
+          ambient: ambientLight,
+          hemi: hemiLight,
+          key: keyLight,
+          fill: fillLight,
+          rim: rimLight,
+        },
+        scene,
+        isSphere,
+        delta
+      );
+      showroom.update(elapsedSec, delta, isSphere);
+      postFx?.setMoodGrade(currentMood, bloomEnabledRef.current, isSphere, elapsedSec);
+
       if (isSphere) {
         const spinSpeed = state.isThinking
           ? 1.15
@@ -1782,7 +1869,7 @@ export const JarvisHologramCore: React.FC<Props> = ({
         _camTarget.set(0, lookAtY, 0);
         camera.lookAt(_camTarget);
 
-        weaponsFloorGrid.visible = isWeaponsOverview;
+        weaponsFloorGrid.visible = isWeaponsOverview && mark85FinishModeRef.current === 'holo';
 
         const morphAge = Math.max(0, elapsedSec - state.morphStartedAt);
         const swipePulse = morphAge < 0.7 ? (1 - morphAge / 0.7) * 0.65 : 0;
@@ -1932,7 +2019,7 @@ export const JarvisHologramCore: React.FC<Props> = ({
         _camTarget.set(0, lookAtY, 0);
         camera.lookAt(_camTarget);
 
-        workbenchGrid.visible = isArsenal;
+        workbenchGrid.visible = isArsenal && mark85FinishModeRef.current === 'holo';
 
         const morphAge = Math.max(0, elapsedSec - state.morphStartedAt);
         const swipePulse = morphAge < 0.7 ? (1 - morphAge / 0.7) * 0.65 : 0;
@@ -2086,7 +2173,11 @@ export const JarvisHologramCore: React.FC<Props> = ({
       }
 
       if (!contextLost) {
-        renderer.render(scene, camera);
+        if (postFx) {
+          postFx.render();
+        } else {
+          renderer.render(scene, camera);
+        }
       }
 
       if (isSoftwareGl) {
@@ -2116,8 +2207,11 @@ export const JarvisHologramCore: React.FC<Props> = ({
       disposeObjectTree(sphereGroup);
       disposeObjectTree(markStageGroup);
       disposeObjectTree(weaponsStageGroup);
+      showroom.dispose();
+      postFx?.dispose();
       applyMark85FinishRef.current = null;
       mark85Finishes.dispose();
+      pbrTextures.dispose();
       envRT.dispose();
       dotTexture.dispose();
       sphereCoreGlowTex.dispose();
@@ -2626,6 +2720,41 @@ export const JarvisHologramCore: React.FC<Props> = ({
             ))}
           </div>
 
+          {/* Sky Lighting Mood Selector */}
+          <div className="flex items-center gap-0.5 p-0.5 rounded-lg bg-slate-900 border border-white/10 shrink-0">
+            <Sun className="w-3 h-3 text-amber-300 mx-1 shrink-0" />
+            {(Object.keys(SHOWROOM_MOOD_PRESETS) as ShowroomLightingMood[]).map((m) => (
+              <button
+                key={m}
+                type="button"
+                onClick={() => setLightingMood(m)}
+                className={`px-1.5 py-1 rounded-md text-[10px] font-medium transition cursor-pointer whitespace-nowrap shrink-0 ${
+                  lightingMood === m
+                    ? 'bg-sky-500/30 text-sky-100 border border-sky-400/50'
+                    : 'text-slate-400 hover:text-slate-100'
+                }`}
+                title={`Lichtstimmung: ${SHOWROOM_MOOD_PRESETS[m].label}`}
+              >
+                {SHOWROOM_MOOD_PRESETS[m].label}
+              </button>
+            ))}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setBloomEnabled((prev) => !prev)}
+            className={`px-2 py-1 rounded-lg border text-[11px] font-medium flex items-center gap-1 transition cursor-pointer whitespace-nowrap shrink-0 ${
+              bloomEnabled
+                ? 'bg-cyan-500/25 border-cyan-400/60 text-cyan-100'
+                : 'border-white/10 text-slate-400 hover:text-slate-100'
+            }`}
+            title="Bloom & Color Grading ein-/ausschalten"
+            aria-label="Bloom ein-/ausschalten"
+          >
+            <Sparkles className="w-3 h-3" />
+            <span className="hidden lg:inline">Bloom</span>
+          </button>
+
           <button
             type="button"
             onClick={() => setShowReferenceImage((prev) => !prev)}
@@ -2768,6 +2897,72 @@ export const JarvisHologramCore: React.FC<Props> = ({
               {explodePercent}%
             </span>
           </label>
+
+          <div className="h-4 w-px bg-sky-500/25 mx-0.5 shrink-0 hidden sm:block" />
+
+          {/* Weapon Material Finish Selector (PBR / 3D-Druck / Holo) */}
+          <div className="flex items-center gap-0.5 p-0.5 rounded-lg bg-slate-900 border border-white/10 shrink-0">
+            {(
+              [
+                { id: 'reference', label: 'PBR' },
+                { id: 'yellow', label: '3D-Druck' },
+                { id: 'holo', label: 'Holo' },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => setMark85FinishMode(opt.id)}
+                className={`px-2 py-1 rounded-md text-[11px] font-medium transition cursor-pointer whitespace-nowrap shrink-0 ${
+                  mark85FinishMode === opt.id
+                    ? opt.id === 'yellow'
+                      ? 'bg-amber-400 text-slate-950 font-semibold'
+                      : opt.id === 'reference'
+                        ? 'bg-sky-600 text-white font-semibold'
+                        : 'bg-cyan-500/30 text-cyan-100 border border-cyan-400/50'
+                    : 'text-slate-400 hover:text-slate-100'
+                }`}
+                title={`Waffen-Oberfläche: ${opt.label}`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+
+          {/* Sky Lighting Mood Selector */}
+          <div className="flex items-center gap-0.5 p-0.5 rounded-lg bg-slate-900 border border-white/10 shrink-0">
+            <Sun className="w-3 h-3 text-amber-300 mx-1 shrink-0" />
+            {(Object.keys(SHOWROOM_MOOD_PRESETS) as ShowroomLightingMood[]).map((m) => (
+              <button
+                key={m}
+                type="button"
+                onClick={() => setLightingMood(m)}
+                className={`px-1.5 py-1 rounded-md text-[10px] font-medium transition cursor-pointer whitespace-nowrap shrink-0 ${
+                  lightingMood === m
+                    ? 'bg-sky-500/30 text-sky-100 border border-sky-400/50'
+                    : 'text-slate-400 hover:text-slate-100'
+                }`}
+                title={`Lichtstimmung: ${SHOWROOM_MOOD_PRESETS[m].label}`}
+              >
+                {SHOWROOM_MOOD_PRESETS[m].label}
+              </button>
+            ))}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setBloomEnabled((prev) => !prev)}
+            className={`px-2 py-1 rounded-lg border text-[11px] font-medium flex items-center gap-1 transition cursor-pointer whitespace-nowrap shrink-0 ${
+              bloomEnabled
+                ? 'bg-cyan-500/25 border-cyan-400/60 text-cyan-100'
+                : 'border-white/10 text-slate-400 hover:text-slate-100'
+            }`}
+            title="Bloom & Color Grading ein-/ausschalten"
+            aria-label="Bloom ein-/ausschalten"
+          >
+            <Sparkles className="w-3 h-3" />
+            <span className="hidden lg:inline">Bloom</span>
+          </button>
 
           {onRemoveHologramItem && (grabbedItemMode || hologramMode !== 'weapons') && (
             <button

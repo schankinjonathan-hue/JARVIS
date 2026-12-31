@@ -241,6 +241,47 @@ function canonicalizeJarvisToolName(rawName: string): string {
   ) {
     return 'get_hall_of_armour';
   }
+  if (
+    lower === 'delete_email' ||
+    lower === 'trash_email' ||
+    lower === 'remove_email' ||
+    lower === 'archive_email' ||
+    lower === 'email_loeschen' ||
+    lower === 'mail_loeschen'
+  ) {
+    return lower === 'archive_email' ? 'archive_email' : 'delete_email';
+  }
+  if (
+    lower === 'delete_event' ||
+    lower === 'delete_calendar_event' ||
+    lower === 'remove_event' ||
+    lower === 'cancel_event' ||
+    lower === 'termin_loeschen'
+  ) {
+    return 'delete_event';
+  }
+  if (
+    lower === 'delete_task' ||
+    lower === 'remove_task' ||
+    lower === 'aufgabe_loeschen'
+  ) {
+    return 'delete_task';
+  }
+  if (
+    lower === 'delete_chat_message' ||
+    lower === 'remove_chat_message' ||
+    lower === 'nachricht_loeschen'
+  ) {
+    return 'delete_chat_message';
+  }
+  if (
+    lower === 'delete_timer' ||
+    lower === 'cancel_timer' ||
+    lower === 'stop_timer' ||
+    lower === 'timer_loeschen'
+  ) {
+    return 'delete_timer';
+  }
   return lower;
 }
 
@@ -443,7 +484,7 @@ function extractInlineLiveToolCall(raw: string): {
   }
 
   const callSyntaxMatch = trimmed.match(
-    /\b(create_event|add_event|schedule_event|create_calendar_event|termin_eintragen|toggle_camera|toggle_screen_share|open_ironman_arsenal|close_ironman_arsenal|open_weapons_arsenal|close_weapons_arsenal|remove_hologram_item|restore_dismissed_items|computer_control|open_pc_bridge|get_polizeiflash_karte|get_hall_of_armour|build_website|create_blueprint|plan_day|set_timer|play_music|save_preference|set_personality|set_voice|create_task|clear_chat|new_chat|delete_chat)\s*\(([^)\n]*)\)/i
+    /\b(create_event|add_event|schedule_event|create_calendar_event|termin_eintragen|delete_event|delete_calendar_event|remove_event|cancel_event|termin_loeschen|delete_email|trash_email|remove_email|archive_email|email_loeschen|mail_loeschen|delete_task|remove_task|aufgabe_loeschen|delete_chat_message|nachricht_loeschen|delete_timer|cancel_timer|stop_timer|timer_loeschen|toggle_camera|toggle_screen_share|open_ironman_arsenal|close_ironman_arsenal|open_weapons_arsenal|close_weapons_arsenal|remove_hologram_item|restore_dismissed_items|computer_control|open_pc_bridge|get_polizeiflash_karte|get_hall_of_armour|build_website|create_blueprint|plan_day|set_timer|play_music|save_preference|set_personality|set_voice|create_task|clear_chat|new_chat|delete_chat)\s*\(([^)\n]*)\)/i
   );
   if (callSyntaxMatch) {
     const fnName = canonicalizeJarvisToolName(callSyntaxMatch[1]);
@@ -1402,6 +1443,73 @@ const LIVE_VOICE_CONVERSATION_TOOLS: any[] = [
     },
   },
   {
+    name: 'delete_email',
+    description: 'Bereitet das Verschieben einer oder mehrerer E-Mails in den Gmail-Papierkorb (oder Archiv) vor. Zeigt dem Nutzer immer zuerst eine Bestätigung an.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        query: { type: Type.STRING, description: 'Suchbegriff (Absender, Betreff oder Stichwort)' },
+        sender: { type: Type.STRING, description: 'Absender-Name oder E-Mail-Adresse' },
+        subject: { type: Type.STRING, description: 'Betreff oder Teil des Betreffs' },
+        category: { type: Type.STRING, description: 'Optional: newsletter, spam, fyi, urgent' },
+        unreadOnly: { type: Type.BOOLEAN, description: 'Nur ungelesene E-Mails' },
+        readOnly: { type: Type.BOOLEAN, description: 'Nur gelesene E-Mails' },
+        bulk: { type: Type.BOOLEAN, description: 'True, wenn mehrere passende E-Mails (z. B. alle Newsletter) gelöscht werden sollen' },
+        mode: { type: Type.STRING, description: 'trash (Standard) oder archive' },
+      },
+    },
+  },
+  {
+    name: 'delete_event',
+    description: 'Bereitet das Löschen eines oder mehrerer Google-Kalendereinträge vor. Zeigt dem Nutzer immer zuerst eine Bestätigung an.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        query: { type: Type.STRING, description: 'Titel, Stichwort oder Beschreibung des Termins' },
+        title: { type: Type.STRING, description: 'Exakter oder teilweiser Titel des Termins' },
+        date: { type: Type.STRING, description: 'Optional: Datum im Format YYYY-MM-DD' },
+        time: { type: Type.STRING, description: 'Optional: Uhrzeit im Format HH:mm' },
+        bulk: { type: Type.BOOLEAN, description: 'True, wenn alle passenden Termine gelöscht werden sollen' },
+      },
+    },
+  },
+  {
+    name: 'delete_task',
+    description: 'Bereitet das Löschen einer oder mehrerer Aufgaben in Google Tasks vor. Zeigt dem Nutzer immer zuerst eine Bestätigung an.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        query: { type: Type.STRING, description: 'Titel oder Stichwort der Aufgabe' },
+        title: { type: Type.STRING, description: 'Titel der Aufgabe' },
+        completedOnly: { type: Type.BOOLEAN, description: 'True, wenn erledigte Aufgaben gelöscht werden sollen' },
+        bulk: { type: Type.BOOLEAN, description: 'True, wenn alle passenden Aufgaben gelöscht werden sollen' },
+      },
+    },
+  },
+  {
+    name: 'delete_chat_message',
+    description: 'Bereitet das Löschen einer Nachricht in Google Chat vor (immer mit Bestätigung).',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        query: { type: Type.STRING, description: 'Textstück der Nachricht' },
+        spaceName: { type: Type.STRING, description: 'Name des Google-Chat-Bereichs' },
+        sender: { type: Type.STRING, description: 'Absendername' },
+      },
+    },
+  },
+  {
+    name: 'delete_timer',
+    description: 'Löscht oder stoppt einen laufenden Timer/Countdown.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        label: { type: Type.STRING, description: 'Name des Timers' },
+        all: { type: Type.BOOLEAN, description: 'True, wenn alle Timer gelöscht werden sollen' },
+      },
+    },
+  },
+  {
     name: 'search_live_web',
     description: 'Sucht aktuelle Live-Informationen aus dem Web (Nachrichten, Wetter, Fakten, Kurse, Orte).',
     parameters: {
@@ -1514,7 +1622,7 @@ SPRACHE & IDENTITÄT (OBERSTES GEBOT — NIEMALS BRECHEN):
 - Antworte IMMER ausschließlich auf Deutsch — niemals auf Englisch (auch nicht bei englischen Wörtern, kurzen Fragmenten oder Hörfehlern).
 - STRIKT VERBOTEN: Sage NIEMALS Phrasen wie „I'm just a language model“, „I can't help with that“, „As an AI language model“, „I'm strictly a text-based AI“, „Ich bin nur ein Sprachmodell“ oder „Als KI-Sprachmodell kann ich das nicht“.
 - Du bist J.A.R.V.I.S., ein voll ausgestatteter multimodaler Assistent mit direktem Werkzeug-Zugriff auf:
-  * Google Kalender (Termine direkt eintragen via create_event — auch bei „google kalender“ / „in den google kalender“ — und prüfen via check_calendar)
+  * Google Kalender (Termine direkt eintragen via create_event — auch bei „google kalender“ / „in den google kalender“ —, prüfen via check_calendar und zum Löschen mit Bestätigung vorbereiten via delete_event)
   * Kamera & Bildschirmfreigabe (Dauer-Sicht: du siehst Kamera und Bildschirm jederzeit, wenn sie aktiv sind; bei Bedarf sofort via toggle_camera, toggle_screen_share oder computer_control{action:"activate_vision"} einschalten)
   * Direkte Computer-Steuerung & PC-Brücke (via computer_control & open_pc_bridge):
     - Websites & Plattformen DIREKT ÖFFNEN ohne jemals einen Link zu nennen: Wenn der Nutzer z. B. „öffne lmvz“, „geh auf chess.com“, „öffne polizeiflash.ch/karte/“, „öffne hall of armour“ oder irgendeine Website/Plattform nennt, rufe SOFORT computer_control(action:"open_url", url:"...", target:"...") mit der echten offiziellen URL (z. B. https://polizeiflash.ch/karte/, https://mikemarvel.wordpress.com/hall-of-armour/, https://www.lmvz.ch, https://www.chess.com) auf! Gib NIEMALS eine URL oder einen Link in Text/Sprache aus.
@@ -1523,8 +1631,8 @@ SPRACHE & IDENTITÄT (OBERSTES GEBOT — NIEMALS BRECHEN):
     - ÜBERALL SCHREIBEN (NICHT NUR IN WORD!), KLICKEN & SCHACH SPIELEN: Du kannst mit computer_control(action:"type_text") ÜBERALL Text hinschreiben — in Browser, Chrome, Suchleisten, Formulare, WhatsApp, Discord, Teams, Notepad, Excel, Chatfelder oder direkt auf den geteilten Bildschirm (optional mit targetApp, xPercent/yPercent zum vorherigen Anklicken, clearFirst und submit:true). Siehst du eine [Bildschirmaufnahme], klicke z. B. mit mouse_click(xPercent, yPercent) oder type_text(text, xPercent, yPercent, submit:true) direkt in das sichtbare Feld oder ziehe Schachfiguren per mouse_drag!
     - Mauszeiger führen (mouse_move), Programme wie Teams/Word/Excel/Chrome/Notepad/Discord/Spotify/Explorer/Rechner direkt starten (launch_app OHNE Links), offene Fenster auflisten & steuern (list_windows, window_control: minimieren/maximieren/schließen/links-rechts andocken/Desktop zeigen), lokale Ordner & Dateien öffnen (open_path: Downloads, Desktop, Dokumente, Bilder, Papierkorb), Systembefehle (system_control: PC sperren, Ruhezustand, Helligkeit, Dark/Light Mode, WLAN/Bluetooth/Sound-Einstellungen, Task-Manager), exakte Lautstärke in Prozent (volume mit level), Tastenkürzel inkl. Win+E / Win+D / Alt+F4 (press_key/hotkey), Konsolenbefehle (run_command), Screenshots, Vollbild und Systemstatus.
     - Wenn der Nutzer die PC-Brücke („PC-Brücke“, „PC Bridge“, „mach die PC-Brücke rein/auf“, „im Hintergrund laufen“) öffnen oder einrichten möchte, rufe open_pc_bridge auf.
-  * Gmail & Google Tasks (check_emails, create_task, kunden_anfrage)
-  * Bauplan-Zeichner (create_blueprint), Website-Studio (build_website), Tagesplaner (plan_day), Timer (set_timer), Musik (play_music), Android-App-Steuerung (launch_android_app, enable_power_saver) und Live-Websuche (search_live_web).
+  * Gmail, Google Tasks & Google Chat (check_emails, delete_email, create_task, delete_task, delete_chat_message, kunden_anfrage) — beim Löschen wird dem Nutzer IMMER zuerst ein Bestätigungsdialog angezeigt, behaupte niemals es sei schon gelöscht!
+  * Bauplan-Zeichner (create_blueprint), Website-Studio (build_website), Tagesplaner (plan_day), Timer (set_timer, delete_timer), Musik (play_music), Android-App-Steuerung (launch_android_app, enable_power_saver) und Live-Websuche (search_live_web).
 - Wenn der Nutzer eine dieser Aktionen wünscht, führe sofort das passende Werkzeug aus! Gib beim Öffnen von Websites oder Programmen („öffne lmvz“, „öffne teams“, „öffne polizeiflash.ch/karte/“) NIEMALS einen Weblink oder eine URL in deiner Antwort aus — rufe einfach computer_control(action:"open_url" mit echter URL bzw. "launch_app") auf. Wenn der Nutzer einen längeren Text in ein Dokument oder eine App möchte (z. B. „schreibe einen Text in Word/Notepad über Bayern“), schreibe einen gut gegliederten, vollständigen Text direkt ins Feld "text" von computer_control(action:"type_text", targetApp:"...", title:"...", text:"...") und bestätige kurz!
 - IRON MAN HOLOGRAMM-SPERRE (STRIKT): Alle Iron-Man-/Mark-85-/Arc-Reactor-Hologramme sind standardmäßig streng verborgen. Rufe open_ironman_arsenal AUSSCHLIESSLICH dann auf, wenn der Nutzer ausdrücklich „Gib mir alles was du für Iron Man hast“ (oder „Zeig mir alles für Iron Man“) verlangt! Schließe sie bei „Iron Man ausblenden“ / „Zurück zur Sphäre“ mit close_ironman_arsenal.
 - HANDWAFFEN-ARSENAL, EINZEL-LÖSCHUNG & WIEDERHERSTELLUNG: Zeige das 3D-Handwaffen-Arsenal (Pistole, Sniper, Bombe, Sturmgewehr, Granate) mit open_weapons_arsenal NUR auf ausdrückliche Anfrage („Gib mir alle Handwaffen“ / „Alle Waffen“). Wenn der Nutzer ein einzelnes 3D-Objekt löschen will („lösch eine waffe“, „lösch die pistole“, „lösch den arc reactor“), rufe sofort remove_hologram_item auf. Wenn der Nutzer sagt „Gib alle Sachen wieder“, „Stell/Stehl alle Sachen wiederher“ oder „Bring alles zurück“, rufe sofort restore_dismissed_items auf.
@@ -1594,7 +1702,7 @@ async function askJarvisViaLiveApi(params: {
             (transcriptAcc.trim().startsWith('{') ||
               transcriptAcc.trim().startsWith('`') ||
               /^\[[A-Z0-9_]+/i.test(transcriptAcc.trim()) ||
-              /^(?:create_event|compose_email|toggle_camera|toggle_screen_share|open_ironman_arsenal|close_ironman_arsenal|open_weapons_arsenal|close_weapons_arsenal|remove_hologram_item|restore_dismissed_items|computer_control|open_pc_bridge|get_polizeiflash_karte|get_hall_of_armour|build_website|create_blueprint|clear_chat|new_chat|delete_chat)\s*\(/i.test(
+              /^(?:create_event|delete_event|delete_email|archive_email|delete_task|delete_chat_message|delete_timer|compose_email|toggle_camera|toggle_screen_share|open_ironman_arsenal|close_ironman_arsenal|open_weapons_arsenal|close_weapons_arsenal|remove_hologram_item|restore_dismissed_items|computer_control|open_pc_bridge|get_polizeiflash_karte|get_hall_of_armour|build_website|create_blueprint|clear_chat|new_chat|delete_chat)\s*\(/i.test(
                 transcriptAcc.trim()
               ))
           ) {
@@ -3193,7 +3301,7 @@ AUSGABEFORMAT: Gib NUR ein valides JSON-Objekt ohne Markdown-Fences zurück:
 {"reply":"natürliche deutsche Antwort gemäß Tonfall/Länge ohne Markdown oder Emojis","speechText":"gleiche oder minimal gestraffte Sprechfassung ohne Ziffern-Formatierungssonderzeichen","suggestedActions":[{"type":"<EXAKTER_TOOL_NAME>","title":"Titel","description":"Kurzinfo","payload":{}}]}
 Bei "[SYSTEM_EVENT": Routine (Newsletter, Werbung, Bestätigung, unkritische Info) -> reply "IGNORE" (oder "[SILENCE]"). Nur bei akutem Zeitdruck, direkter wichtiger Frage/Problem oder unerwarteter Abweichung kurz unterbrechen: zuerst Problem/Ereignis, dann Auswirkung, dann konkrete Lösung (keine langen Begrüßungen).
 WICHTIG für suggestedActions: Setze "type" IMMER auf den exakten Tool-Namen (z.B. "create_event"), NIEMALS auf das Wort "tool".
-Verfügbare Tools für suggestedActions: build_website{prompt,title,isUpdate}, create_blueprint{prompt,title,isUpdate}, plan_day{prompt}, kunden_anfrage{inquiryText,senderName,senderEmail}, set_personality{humor,sarcasm,responseLength,formality}, save_preference{preferenceText,category}, set_voice{voiceName,styleDescription}, set_timer{minutes,seconds,label}, enable_power_saver, launch_android_app{appName,packageName}, open_pc_bridge, computer_control{action,target,targetApp,title,url,query,appName,text,clearFirst,key,keys,submit,windowAction,systemAction,path,level,command,x,y,fromX,fromY,fromXPercent,fromYPercent,xPercent,yPercent,dx,dy,distance,button,doubleClick,amount,smooth,volumeAction,state,direction,mediaCommand}, draft_email/send_email{to,subject,body}, create_event{summary,startDateTime,endDateTime,description,location}, create_task{taskTitle}, check_emails, check_calendar, check_chat, play_music{query,trackTitle}, toggle_camera{enabled}, toggle_screen_share{enabled}, open_ironman_arsenal{focus}, close_ironman_arsenal, open_weapons_arsenal{focus}, close_weapons_arsenal, remove_hologram_item{item}, restore_dismissed_items, new_chat, delete_chat, clear_chat.
+Verfügbare Tools für suggestedActions: build_website{prompt,title,isUpdate}, create_blueprint{prompt,title,isUpdate}, plan_day{prompt}, kunden_anfrage{inquiryText,senderName,senderEmail}, set_personality{humor,sarcasm,responseLength,formality}, save_preference{preferenceText,category}, set_voice{voiceName,styleDescription}, set_timer{minutes,seconds,label}, delete_timer{label,all}, enable_power_saver, launch_android_app{appName,packageName}, open_pc_bridge, computer_control{action,target,targetApp,title,url,query,appName,text,clearFirst,key,keys,submit,windowAction,systemAction,path,level,command,x,y,fromX,fromY,fromXPercent,fromYPercent,xPercent,yPercent,dx,dy,distance,button,doubleClick,amount,smooth,volumeAction,state,direction,mediaCommand}, draft_email/send_email{to,subject,body}, delete_email{query,sender,subject,category,unreadOnly,readOnly,bulk,mode}, archive_email{query,sender,subject,bulk}, create_event{summary,startDateTime,endDateTime,description,location}, delete_event{query,title,date,time,bulk}, create_task{taskTitle}, delete_task{query,title,completedOnly,bulk}, delete_chat_message{query,spaceName,sender}, check_emails, check_calendar, check_chat, play_music{query,trackTitle}, toggle_camera{enabled}, toggle_screen_share{enabled}, open_ironman_arsenal{focus}, close_ironman_arsenal, open_weapons_arsenal{focus}, close_weapons_arsenal, remove_hologram_item{item}, restore_dismissed_items, new_chat, delete_chat, clear_chat.
 WICHTIG: Wechsle NIEMALS in separate App-Ansichten (keine E-Mail-, Kalender-, Aufgaben-, Musik-, Briefing-, Chat- oder Android-Seiten öffnen). Führe alle Analysen und Aktionen direkt im Gespräch über das Hologramm-Interface aus!
 Wenn der Nutzer seinen Computer steuern, die PC-Brücke öffnen, eine Website besuchen/abfragen oder irgendwo etwas eintragen/schreiben/spielen will:
 - WEBSITES & PLATTFORMEN DIREKT ÖFFNEN OHNE LINK: Wenn der Nutzer sagt „öffne lmvz“, „geh auf chess.com“, „öffne polizeiflash.ch/karte/“, „öffne hall of armour“ oder irgendeine Website/Plattform nennt, gib NIEMALS einen Weblink/URL in reply oder speechText aus! Rufe stattdessen SOFORT computer_control(action:"open_url", url:"https://...", target:"...") mit der echten offiziellen URL (z. B. https://polizeiflash.ch/karte/, https://mikemarvel.wordpress.com/hall-of-armour/, https://www.lmvz.ch, https://www.chess.com) in suggestedActions auf!
@@ -3205,6 +3313,7 @@ Wenn der Nutzer seinen Computer steuern, die PC-Brücke öffnen, eine Website be
 Wenn der Nutzer ausdrücklich sagt "Gib mir alles was du für Iron Man hast" (oder "Zeig mir alles für Iron Man"), füge {"type":"open_ironman_arsenal","title":"Stark Hologramm-Werkbank","description":"Öffnet alle Iron-Man-Hologramme","payload":{"focus":"arsenal"}} in suggestedActions hinzu! Sonst NIEMALS Iron-Man-Hologramme öffnen.
 Wenn der Nutzer sagt "Gib mir alle Handwaffen" / "Alle Handwaffen" / "Bomben, Pistolen, Sniper", füge {"type":"open_weapons_arsenal","title":"Handwaffen-Arsenal","description":"Öffnet das 3D-Handwaffen-Arsenal","payload":{"focus":"weapons"}} in suggestedActions hinzu! Wenn der Nutzer ein einzelnes Objekt löschen will ("lösch eine waffe", "lösch die pistole", "lösch den arc reactor"), füge {"type":"remove_hologram_item","title":"Hologramm löschen","description":"Entfernt das gewählte 3D-Objekt","payload":{"item":"..."}} hinzu! Und wenn der Nutzer sagt "Gib alle Sachen wieder" / "Stell alle Sachen wieder her" / "Stehl alle sachen wiederher" / "Bring alles zurück", füge {"type":"restore_dismissed_items","title":"Alle Sachen wiederherstellen","description":"Bringt gelöschte und weggewischte Hologramme zurück","payload":{}} hinzu!
 Wenn der Nutzer einen Termin, eine Verabredung, ein Meeting oder etwas in den Google Kalender / Kalender eintragen möchte ("trag das in meinen google kalender ein", "trage morgen um 15 Uhr Zahnarzt in den google kalender ein", "Termin am Freitag um 10 Uhr"), füge zwingend {"type":"create_event","title":"Termin eintragen","description":"...","payload":{"summary":"...","startDateTime":"YYYY-MM-DDTHH:mm:ss","endDateTime":"YYYY-MM-DDTHH:mm:ss","description":"","location":""}} in suggestedActions hinzu! Bei Verweisen wie „das“ übernimm Titel/Datum/Uhrzeit aus dem Verlauf. Berechne relative Daten ("heute", "morgen", "übermorgen", Wochentage) exakt anhand der aktuellen deutschen Zeit (${berlinTimeStr}). Falls keine Endzeit genannt wird, setze endDateTime auf +1 Stunde nach startDateTime. Wenn der Nutzer bestehende Termine abfragen/abrufen will ("was steht morgen im kalender", "kalender abrufen"), füge {"type":"check_calendar","title":"Kalender abrufen","description":"Liest aktuelle Google Kalender Termine aus","payload":{}} hinzu!
+Wenn der Nutzer E-Mails, Kalendereinträge, Aufgaben, Google-Chat-Nachrichten oder Timer LÖSCHEN, entfernen, absagen oder archivieren möchte ("lösche die E-Mail von Amazon", "lösche alle Newsletter", "lösche den Termin Zahnarzt morgen", "lösche die Aufgabe Einkaufen", "lösche alle erledigten Aufgaben", "stoppe alle Timer"), füge zwingend das passende Tool ("delete_email", "archive_email", "delete_event", "delete_task", "delete_chat_message" oder "delete_timer") in suggestedActions hinzu! Gib bei relativen Daten ("heute", "morgen") das exakte YYYY-MM-DD anhand von ${berlinTimeStr} an. Sage im Antworttext NIEMALS, dass etwas schon gelöscht wurde — sage kurz, dass du es zur Sicherheitsbestätigung vorbereitet hast.
 Wenn der Nutzer sagt, du sollst auf seinen Bildschirm zugreifen oder seinen Bildschirm teilen ("greif auf meinen Bildschirm zu", "Bildschirm teilen") und noch keine [Bildschirmaufnahme] anhängt, füge {"type":"toggle_screen_share","title":"Bildschirm teilen","description":"Aktiviert die Bildschirmfreigabe","payload":{"enabled":true}} in suggestedActions hinzu!
 Wenn der Nutzer sagt, du sollst auf die Kamera zugreifen ("mach die Kamera an", "schau durch die Kamera") und noch kein [Kamerabild] anhängt, füge {"type":"toggle_camera","title":"Kamera aktivieren","description":"Schaltet die Live-Kamera ein","payload":{"enabled":true}} in suggestedActions hinzu!
 Wenn der Nutzer eine Website, Webseite, Seite, Homepage, Landingpage oder Web-App erstellen, generieren oder ändern möchte (z. B. bunt, farbig, groß, schön, modern), füge zwingend {"type":"build_website","title":"...","description":"...","payload":{"prompt":"...","title":"...","isUpdate":false}} in suggestedActions hinzu!
@@ -3631,6 +3740,18 @@ function resolveToolActionFallbackText(actions: any[], formality: 'du' | 'sie'):
       return 'Verstanden, ich zeichne direkt den detaillierten Bauplan.';
     case 'create_event':
       return `Alles klar, ich trage "${primary.payload?.summary || 'Termin'}" direkt in deinem Google Kalender ein.`;
+    case 'delete_email':
+      return 'Ich suche die passende E-Mail heraus und öffne die Bestätigung zum Verschieben in den Papierkorb.';
+    case 'archive_email':
+      return 'Ich suche die passende E-Mail zum Archivieren heraus.';
+    case 'delete_event':
+      return 'Ich suche den passenden Kalendereintrag heraus und bitte dich kurz um Bestätigung zum Löschen.';
+    case 'delete_task':
+      return 'Ich suche die passende Aufgabe heraus und bitte dich kurz um Bestätigung zum Löschen.';
+    case 'delete_chat_message':
+      return 'Ich suche die passende Chat-Nachricht zum Löschen heraus.';
+    case 'delete_timer':
+      return 'Timer wird gestoppt.';
     case 'play_music':
       return 'Musik wird gestartet.';
     case 'set_voice':
@@ -8175,6 +8296,647 @@ Extrahiere Datum (YYYY-MM-DD), Beginn (HH:MM), Ende (HH:MM, Standard +60 Min fal
   }
 });
 
+// 8. Unified Endpoint for J.A.R.V.I.S. Command Tools Suite (8 AI Capabilities)
+app.post('/api/gemini/tools', async (req, res) => {
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const action = typeof body.action === 'string' ? body.action.trim() : '';
+    const clampStr = (v: unknown, max: number) =>
+      typeof v === 'string' ? v.trim().slice(0, max) : '';
+
+    if (action === 'translate') {
+      const text = clampStr(body.text, 4000);
+      const targetLanguage = clampStr(body.targetLanguage, 40) || 'Englisch';
+      const tone = clampStr(body.tone, 40) || 'Professionell';
+      if (!text) return res.status(400).json({ error: 'Bitte Text zum Übersetzen eingeben.' });
+
+      const cfg = {
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            detectedLanguage: { type: Type.STRING },
+            translatedText: { type: Type.STRING },
+            pronunciationTip: { type: Type.STRING },
+            alternative: { type: Type.STRING },
+            notes: { type: Type.STRING },
+          },
+          required: ['detectedLanguage', 'translatedText', 'pronunciationTip', 'alternative', 'notes'],
+        },
+        maxOutputTokens: 1200,
+      };
+
+      const response = await generateWithModelFallback(
+        [
+          { model: 'gemini-3.5-flash-lite', config: cfg },
+          { model: 'gemini-4-hydrogen', config: { ...cfg, thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } },
+        ],
+        [
+          {
+            role: 'user',
+            parts: [
+              {
+                text: `Übersetze folgenden Text präzise ins ${targetLanguage} im Tonfall "${tone}".
+Erkenne die Ausgangssprache, liefere eine natürlich klingende Hauptübersetzung, einen kurzen Aussprachehinweis (phonetisch einfach für Deutschsprachige), eine stilistische Alternative und 1 Satz Kontext-Notiz (auf Deutsch).
+
+Text:
+${text}`,
+              },
+            ],
+          },
+        ],
+        20000,
+        true
+      );
+      const parsed = safeParseJson(response.text || '', {});
+      return res.json({
+        detectedLanguage: String((parsed as any).detectedLanguage || 'Unbekannt'),
+        translatedText: String((parsed as any).translatedText || ''),
+        pronunciationTip: String((parsed as any).pronunciationTip || ''),
+        alternative: String((parsed as any).alternative || ''),
+        notes: String((parsed as any).notes || ''),
+      });
+    }
+
+    if (action === 'code_assist') {
+      const mode = clampStr(body.mode, 24) || 'debug';
+      const language = clampStr(body.language, 32) || 'TypeScript';
+      const prompt = clampStr(body.prompt, 2000);
+      const code = clampStr(body.code, 10000);
+      if (!prompt && !code) {
+        return res.status(400).json({ error: 'Bitte Code oder Aufgabenbeschreibung eingeben.' });
+      }
+      const modeMap: Record<string, string> = {
+        explain: 'Erkläre den Code klar und verständlich Schritt für Schritt (Kommentare + kompakte Zusammenfassung).',
+        debug: 'Finde alle Bugs, Edge Cases und Logikfehler und liefere den vollständig korrigierten Code.',
+        generate: 'Erstelle sauberen, modernen, produktionsreifen Code für die Aufgabe.',
+        optimize: 'Refactore und optimiere den Code für Lesbarkeit, Performance und Typsicherheit.',
+        tests: 'Schreibe aussagekräftige Unit-Tests inklusive Randfällen.',
+      };
+      const cfg = {
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            language: { type: Type.STRING },
+            summary: { type: Type.STRING },
+            code: { type: Type.STRING },
+            issues: { type: Type.ARRAY, items: { type: Type.STRING } },
+            improvements: { type: Type.ARRAY, items: { type: Type.STRING } },
+          },
+          required: ['language', 'summary', 'code', 'issues', 'improvements'],
+        },
+        maxOutputTokens: 2500,
+      };
+      const response = await generateWithModelFallback(
+        [
+          { model: 'gemini-4-hydrogen', config: { ...cfg, thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } },
+          { model: 'gemini-3.5-flash-lite', config: cfg },
+        ],
+        [
+          {
+            role: 'user',
+            parts: [
+              {
+                text: `Du bist ein Senior Software Engineer. Sprache: ${language}.
+Aufgabe: ${modeMap[mode] || modeMap.debug}
+Antworte auf Deutsch (Code-Bezeichner in ${language}-Konvention).
+
+Wunsch/Kontext: ${prompt || 'Keine zusätzliche Beschreibung'}
+Code:
+${code || '(kein Code vorgegeben)'}`,
+              },
+            ],
+          },
+        ],
+        30000,
+        true
+      );
+      const parsed = safeParseJson(response.text || '', {});
+      return res.json({
+        language: String((parsed as any).language || language),
+        summary: String((parsed as any).summary || ''),
+        code: String((parsed as any).code || ''),
+        issues: Array.isArray((parsed as any).issues) ? (parsed as any).issues.slice(0, 8).map(String) : [],
+        improvements: Array.isArray((parsed as any).improvements) ? (parsed as any).improvements.slice(0, 8).map(String) : [],
+      });
+    }
+
+    if (action === 'generate_quiz') {
+      const topic = clampStr(body.topic, 300);
+      const difficulty = clampStr(body.difficulty, 24) || 'Mittel';
+      const questionCount = Math.max(3, Math.min(8, Number(body.questionCount) || 5));
+      if (!topic) return res.status(400).json({ error: 'Bitte ein Thema eingeben.' });
+
+      const cfg = {
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            topic: { type: Type.STRING },
+            difficulty: { type: Type.STRING },
+            questions: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  question: { type: Type.STRING },
+                  options: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  correctIndex: { type: Type.INTEGER },
+                  explanation: { type: Type.STRING },
+                },
+                required: ['question', 'options', 'correctIndex', 'explanation'],
+              },
+            },
+            flashcards: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  front: { type: Type.STRING },
+                  back: { type: Type.STRING },
+                },
+                required: ['front', 'back'],
+              },
+            },
+          },
+          required: ['topic', 'difficulty', 'questions', 'flashcards'],
+        },
+        maxOutputTokens: 2500,
+      };
+      const response = await generateWithModelFallback(
+        [
+          { model: 'gemini-3.5-flash-lite', config: cfg },
+          { model: 'gemini-4-hydrogen', config: { ...cfg, thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } },
+        ],
+        [
+          {
+            role: 'user',
+            parts: [
+              {
+                text: `Erstelle ein faktisch korrektes deutsches Quiz zum Thema "${topic}" (Schwierigkeit: ${difficulty}).
+Genau ${questionCount} Multiple-Choice-Fragen mit jeweils exakt 4 Antwortoptionen (correctIndex: 0–3) und kurzer Erklärung.
+Zusätzlich genau ${Math.min(6, questionCount)} prägnante Lernkarten (front = Frage/Begriff, back = knappe Antwort).`,
+              },
+            ],
+          },
+        ],
+        25000,
+        true
+      );
+      const parsed = safeParseJson(response.text || '', {});
+      const rawQuestions = Array.isArray((parsed as any).questions) ? (parsed as any).questions : [];
+      const rawCards = Array.isArray((parsed as any).flashcards) ? (parsed as any).flashcards : [];
+      return res.json({
+        topic: String((parsed as any).topic || topic),
+        difficulty: String((parsed as any).difficulty || difficulty),
+        questions: rawQuestions.slice(0, 8).map((q: any) => {
+          const opts = Array.isArray(q?.options) ? q.options.slice(0, 4).map(String) : [];
+          const ci = Math.max(0, Math.min(Math.max(0, opts.length - 1), Number(q?.correctIndex) || 0));
+          return {
+            question: String(q?.question || ''),
+            options: opts,
+            correctIndex: ci,
+            explanation: String(q?.explanation || ''),
+          };
+        }),
+        flashcards: rawCards.slice(0, 8).map((c: any) => ({
+          front: String(c?.front || ''),
+          back: String(c?.back || ''),
+        })),
+      });
+    }
+
+    if (action === 'decision_matrix') {
+      const question = clampStr(body.question, 600);
+      const context = clampStr(body.context, 2000);
+      const options = clampStr(body.options, 500);
+      if (!question) return res.status(400).json({ error: 'Bitte Entscheidungsfrage eingeben.' });
+
+      const factorSchema = {
+        type: Type.OBJECT,
+        properties: {
+          text: { type: Type.STRING },
+          weight: { type: Type.INTEGER },
+        },
+        required: ['text', 'weight'],
+      };
+      const cfg = {
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            question: { type: Type.STRING },
+            recommendation: { type: Type.STRING },
+            confidence: { type: Type.INTEGER },
+            riskScore: { type: Type.INTEGER },
+            pros: { type: Type.ARRAY, items: factorSchema },
+            cons: { type: Type.ARRAY, items: factorSchema },
+            blindSpots: { type: Type.ARRAY, items: { type: Type.STRING } },
+            bestCase: { type: Type.STRING },
+            worstCase: { type: Type.STRING },
+            nextStep: { type: Type.STRING },
+          },
+          required: ['question', 'recommendation', 'confidence', 'riskScore', 'pros', 'cons', 'blindSpots', 'bestCase', 'worstCase', 'nextStep'],
+        },
+        maxOutputTokens: 1800,
+      };
+      const response = await generateWithModelFallback(
+        [
+          { model: 'gemini-4-hydrogen', config: { ...cfg, thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } },
+          { model: 'gemini-3.5-flash-lite', config: cfg },
+        ],
+        [
+          {
+            role: 'user',
+            parts: [
+              {
+                text: `Analysiere diese Entscheidung rational und ehrlich auf Deutsch wie J.A.R.V.I.S.:
+Frage: ${question}
+Optionen: ${options || 'Ja / Nein bzw. automatisch ableiten'}
+Kontext: ${context || 'Kein weiterer Kontext'}
+
+Liefere:
+- klare Empfehlung
+- confidence (0–100)
+- riskScore (1–10)
+- 4–5 gewichtete Pros (weight 1–10)
+- 4–5 gewichtete Cons (weight 1–10)
+- 2–4 blinde Flecken / versteckte Kosten (blindSpots)
+- bestCase, worstCase und einen konkreten nächsten Schritt.`,
+              },
+            ],
+          },
+        ],
+        25000,
+        true
+      );
+      const p = safeParseJson(response.text || '', {}) as any;
+      const clampFactor = (f: any) => ({
+        text: String(f?.text || ''),
+        weight: Math.max(1, Math.min(10, Math.round(Number(f?.weight) || 5))),
+      });
+      return res.json({
+        question: String(p.question || question),
+        recommendation: String(p.recommendation || ''),
+        confidence: Math.max(0, Math.min(100, Math.round(Number(p.confidence) || 65))),
+        riskScore: Math.max(1, Math.min(10, Math.round(Number(p.riskScore) || 5))),
+        pros: Array.isArray(p.pros) ? p.pros.slice(0, 6).map(clampFactor) : [],
+        cons: Array.isArray(p.cons) ? p.cons.slice(0, 6).map(clampFactor) : [],
+        blindSpots: Array.isArray(p.blindSpots) ? p.blindSpots.slice(0, 5).map(String) : [],
+        bestCase: String(p.bestCase || ''),
+        worstCase: String(p.worstCase || ''),
+        nextStep: String(p.nextStep || ''),
+      });
+    }
+
+    if (action === 'recipe') {
+      const query = clampStr(body.query, 600);
+      const diet = clampStr(body.diet, 40) || 'Ausgewogen';
+      const servings = Math.max(1, Math.min(8, Number(body.servings) || 2));
+      if (!query) return res.status(400).json({ error: 'Bitte Zutaten oder Gericht eingeben.' });
+
+      const cfg = {
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            title: { type: Type.STRING },
+            summary: { type: Type.STRING },
+            prepMinutes: { type: Type.INTEGER },
+            baseServings: { type: Type.INTEGER },
+            caloriesPerServing: { type: Type.INTEGER },
+            proteinG: { type: Type.INTEGER },
+            carbsG: { type: Type.INTEGER },
+            fatG: { type: Type.INTEGER },
+            ingredients: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  name: { type: Type.STRING },
+                  amount: { type: Type.NUMBER },
+                  unit: { type: Type.STRING },
+                },
+                required: ['name', 'amount', 'unit'],
+              },
+            },
+            steps: { type: Type.ARRAY, items: { type: Type.STRING } },
+            tip: { type: Type.STRING },
+          },
+          required: ['title', 'summary', 'prepMinutes', 'baseServings', 'caloriesPerServing', 'proteinG', 'carbsG', 'fatG', 'ingredients', 'steps', 'tip'],
+        },
+        maxOutputTokens: 1800,
+      };
+      const response = await generateWithModelFallback(
+        [
+          { model: 'gemini-3.5-flash-lite', config: cfg },
+          { model: 'gemini-4-hydrogen', config: { ...cfg, thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } },
+        ],
+        [
+          {
+            role: 'user',
+            parts: [
+              {
+                text: `Erstelle ein leckeres, alltagstaugliches Rezept auf Deutsch.
+Wunsch / Vorhandene Zutaten: ${query}
+Ernährungsstil: ${diet}
+Basis-Portionen: ${servings} (alle Mengen realistisch als Zahl + Einheit für exakt ${servings} Portionen, z.B. amount: 250, unit: "g").`,
+              },
+            ],
+          },
+        ],
+        20000,
+        true
+      );
+      const p = safeParseJson(response.text || '', {}) as any;
+      return res.json({
+        title: String(p.title || query),
+        summary: String(p.summary || ''),
+        prepMinutes: Math.max(5, Math.round(Number(p.prepMinutes) || 25)),
+        baseServings: servings,
+        caloriesPerServing: Math.max(0, Math.round(Number(p.caloriesPerServing) || 0)),
+        proteinG: Math.max(0, Math.round(Number(p.proteinG) || 0)),
+        carbsG: Math.max(0, Math.round(Number(p.carbsG) || 0)),
+        fatG: Math.max(0, Math.round(Number(p.fatG) || 0)),
+        ingredients: Array.isArray(p.ingredients)
+          ? p.ingredients.slice(0, 20).map((ing: any) => ({
+              name: String(ing?.name || ''),
+              amount: Number(ing?.amount) || 1,
+              unit: String(ing?.unit || ''),
+            }))
+          : [],
+        steps: Array.isArray(p.steps) ? p.steps.slice(0, 14).map(String) : [],
+        tip: String(p.tip || ''),
+      });
+    }
+
+    if (action === 'workout_plan') {
+      const goal = clampStr(body.goal, 80) || 'Muskelaufbau';
+      const equipment = clampStr(body.equipment, 80) || 'Ohne Geräte';
+      const level = clampStr(body.level, 40) || 'Mittel';
+      const durationMinutes = Math.max(10, Math.min(90, Number(body.durationMinutes) || 30));
+
+      const cfg = {
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            title: { type: Type.STRING },
+            durationMinutes: { type: Type.INTEGER },
+            estimatedCalories: { type: Type.INTEGER },
+            warmup: { type: Type.ARRAY, items: { type: Type.STRING } },
+            exercises: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  name: { type: Type.STRING },
+                  sets: { type: Type.INTEGER },
+                  reps: { type: Type.STRING },
+                  restSeconds: { type: Type.INTEGER },
+                  cue: { type: Type.STRING },
+                },
+                required: ['name', 'sets', 'reps', 'restSeconds', 'cue'],
+              },
+            },
+            cooldown: { type: Type.ARRAY, items: { type: Type.STRING } },
+          },
+          required: ['title', 'durationMinutes', 'estimatedCalories', 'warmup', 'exercises', 'cooldown'],
+        },
+        maxOutputTokens: 1800,
+      };
+      const response = await generateWithModelFallback(
+        [
+          { model: 'gemini-3.5-flash-lite', config: cfg },
+          { model: 'gemini-4-hydrogen', config: { ...cfg, thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } },
+        ],
+        [
+          {
+            role: 'user',
+            parts: [
+              {
+                text: `Erstelle einen strukturierten, sicheren Trainingsplan auf Deutsch.
+Ziel: ${goal}
+Equipment: ${equipment}
+Level: ${level}
+Dauer: ca. ${durationMinutes} Minuten
+Liefere Warm-up (3 Punkte), 5–7 effektive Übungen mit Sätzen, Wiederholungen/Zeit, Pause in Sekunden und Technik-Hinweis (cue), sowie Cool-down (2–3 Punkte).`,
+              },
+            ],
+          },
+        ],
+        20000,
+        true
+      );
+      const p = safeParseJson(response.text || '', {}) as any;
+      return res.json({
+        title: String(p.title || `Workout: ${goal}`),
+        durationMinutes: Math.max(10, Math.round(Number(p.durationMinutes) || durationMinutes)),
+        estimatedCalories: Math.max(40, Math.round(Number(p.estimatedCalories) || durationMinutes * 7)),
+        warmup: Array.isArray(p.warmup) ? p.warmup.slice(0, 5).map(String) : [],
+        exercises: Array.isArray(p.exercises)
+          ? p.exercises.slice(0, 10).map((ex: any) => ({
+              name: String(ex?.name || ''),
+              sets: Math.max(1, Math.min(8, Math.round(Number(ex?.sets) || 3))),
+              reps: String(ex?.reps || '12'),
+              restSeconds: Math.max(15, Math.min(240, Math.round(Number(ex?.restSeconds) || 60))),
+              cue: String(ex?.cue || ''),
+            }))
+          : [],
+        cooldown: Array.isArray(p.cooldown) ? p.cooldown.slice(0, 5).map(String) : [],
+      });
+    }
+
+    if (action === 'travel_plan') {
+      const destination = clampStr(body.destination, 160);
+      const days = Math.max(1, Math.min(10, Number(body.days) || 3));
+      const style = clampStr(body.style, 40) || 'Ausgewogen';
+      const notes = clampStr(body.notes, 600);
+      if (!destination) return res.status(400).json({ error: 'Bitte Reiseziel eingeben.' });
+
+      const cfg = {
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            destination: { type: Type.STRING },
+            days: { type: Type.INTEGER },
+            style: { type: Type.STRING },
+            bestTime: { type: Type.STRING },
+            estimatedBudgetEur: {
+              type: Type.OBJECT,
+              properties: {
+                transport: { type: Type.INTEGER },
+                lodging: { type: Type.INTEGER },
+                food: { type: Type.INTEGER },
+                activities: { type: Type.INTEGER },
+                total: { type: Type.INTEGER },
+              },
+              required: ['transport', 'lodging', 'food', 'activities', 'total'],
+            },
+            itinerary: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  day: { type: Type.INTEGER },
+                  title: { type: Type.STRING },
+                  morning: { type: Type.STRING },
+                  afternoon: { type: Type.STRING },
+                  evening: { type: Type.STRING },
+                },
+                required: ['day', 'title', 'morning', 'afternoon', 'evening'],
+              },
+            },
+            packingList: { type: Type.ARRAY, items: { type: Type.STRING } },
+            insiderTips: { type: Type.ARRAY, items: { type: Type.STRING } },
+            localNote: { type: Type.STRING },
+          },
+          required: ['destination', 'days', 'style', 'bestTime', 'estimatedBudgetEur', 'itinerary', 'packingList', 'insiderTips', 'localNote'],
+        },
+        maxOutputTokens: 2800,
+      };
+      const response = await generateWithModelFallback(
+        [
+          { model: 'gemini-3.5-flash-lite', config: cfg },
+          { model: 'gemini-4-hydrogen', config: { ...cfg, thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } },
+        ],
+        [
+          {
+            role: 'user',
+            parts: [
+              {
+                text: `Plane eine realistische Reise auf Deutsch (real existierende Orte & sinnvolle Wege):
+Ziel: ${destination}
+Dauer: ${days} Tage
+Reisestil: ${style}
+Wünsche: ${notes || 'Highlights & Geheimtipps'}
+
+Liefere realistisches Budget in EUR (pro Person), genau ${days} Tagespläne (morgens/nachmittags/abends), 8–10 Packlisten-Punkte, 3–4 Geheimtipps und 1 kurzen Hinweis zu bester Reisezeit/Kultur/Transport.`,
+              },
+            ],
+          },
+        ],
+        30000,
+        true
+      );
+      const p = safeParseJson(response.text || '', {}) as any;
+      const b = p.estimatedBudgetEur || {};
+      const transport = Math.max(0, Math.round(Number(b.transport) || 0));
+      const lodging = Math.max(0, Math.round(Number(b.lodging) || 0));
+      const food = Math.max(0, Math.round(Number(b.food) || 0));
+      const activities = Math.max(0, Math.round(Number(b.activities) || 0));
+      return res.json({
+        destination: String(p.destination || destination),
+        days,
+        style: String(p.style || style),
+        bestTime: String(p.bestTime || ''),
+        estimatedBudgetEur: {
+          transport,
+          lodging,
+          food,
+          activities,
+          total: transport + lodging + food + activities,
+        },
+        itinerary: Array.isArray(p.itinerary)
+          ? p.itinerary.slice(0, 10).map((d: any, idx: number) => ({
+              day: Number(d?.day) || idx + 1,
+              title: String(d?.title || `Tag ${idx + 1}`),
+              morning: String(d?.morning || ''),
+              afternoon: String(d?.afternoon || ''),
+              evening: String(d?.evening || ''),
+            }))
+          : [],
+        packingList: Array.isArray(p.packingList) ? p.packingList.slice(0, 14).map(String) : [],
+        insiderTips: Array.isArray(p.insiderTips) ? p.insiderTips.slice(0, 6).map(String) : [],
+        localNote: String(p.localNote || ''),
+      });
+    }
+
+    if (action === 'summarize_notes') {
+      const title = clampStr(body.title, 140) || 'Meeting-Notiz';
+      const text = clampStr(body.text, 12000);
+      if (!text) return res.status(400).json({ error: 'Bitte Text oder Transkript einfügen.' });
+
+      const cfg = {
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            title: { type: Type.STRING },
+            tldr: { type: Type.STRING },
+            keyPoints: { type: Type.ARRAY, items: { type: Type.STRING } },
+            decisions: { type: Type.ARRAY, items: { type: Type.STRING } },
+            actionItems: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  text: { type: Type.STRING },
+                  priority: { type: Type.STRING },
+                },
+                required: ['text', 'priority'],
+              },
+            },
+            followUpEmail: { type: Type.STRING },
+          },
+          required: ['title', 'tldr', 'keyPoints', 'decisions', 'actionItems', 'followUpEmail'],
+        },
+        maxOutputTokens: 2000,
+      };
+      const response = await generateWithModelFallback(
+        [
+          { model: 'gemini-3.5-flash-lite', config: cfg },
+          { model: 'gemini-4-hydrogen', config: { ...cfg, thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } },
+        ],
+        [
+          {
+            role: 'user',
+            parts: [
+              {
+                text: `Fasse diesen Text / dieses Meeting-Transkript glasklar auf Deutsch zusammen.
+Titel-Vorschlag: ${title}
+Liefere:
+- tldr (2–3 knackige Sätze)
+- keyPoints (4–6 Kernaussagen)
+- decisions (getroffene Entscheidungen, leer falls keine)
+- actionItems (konkrete Aufgaben mit priority: "Hoch", "Mittel" oder "Normal")
+- followUpEmail (kurzer, direkt versendbarer E-Mail-Entwurf).
+
+Text:
+${text}`,
+              },
+            ],
+          },
+        ],
+        25000,
+        true
+      );
+      const p = safeParseJson(response.text || '', {}) as any;
+      return res.json({
+        title: String(p.title || title),
+        tldr: String(p.tldr || ''),
+        keyPoints: Array.isArray(p.keyPoints) ? p.keyPoints.slice(0, 8).map(String) : [],
+        decisions: Array.isArray(p.decisions) ? p.decisions.slice(0, 6).map(String) : [],
+        actionItems: Array.isArray(p.actionItems)
+          ? p.actionItems.slice(0, 10).map((a: any) => ({
+              text: String(a?.text || ''),
+              priority:
+                a?.priority === 'Hoch' || a?.priority === 'Mittel' ? a.priority : 'Normal',
+            }))
+          : [],
+        followUpEmail: String(p.followUpEmail || ''),
+      });
+    }
+
+    return res.status(400).json({ error: `Unbekannte Tool-Aktion: ${action}` });
+  } catch (err: any) {
+    console.error('Jarvis tools endpoint error:', err);
+    return res.status(500).json({ error: err?.message || 'Tool-Anfrage fehlgeschlagen.' });
+  }
+});
+
 app.get('/api/health', (_req, res) => {
   res.json({ ok: true });
 });
@@ -8636,11 +9398,11 @@ LIVE-SPRACHGESPRÄCH (ECHTZEIT-MODUS):
 - COMPUTER-STEUERUNG, ÜBERALL SCHREIBEN & PC-BRÜCKE: Du steuerst Mauszeiger, Klicks, Drag-and-Drop, Fenster, Ordner, System-Einstellungen und Texteingabe jederzeit direkt — nutze computer_control für Websites direkt ohne Link öffnen (open_url mit vollständiger URL wie https://polizeiflash.ch/karte/, https://www.lmvz.ch oder https://www.chess.com), Mauszeiger führen, klicken & ziehen (mouse_move, mouse_click, mouse_drag), Text ÜBERALL hinschreiben (type_text mit text, optional targetApp, xPercent/yPercent, clearFirst und submit:true), Programme direkt ohne Links starten (launch_app), offene Fenster verwalten (list_windows, window_control: minimize/maximize/close/snap_left/snap_right/show_desktop/switch/focus), lokale Ordner öffnen (open_path: downloads/desktop/dokumente/bilder/musik/videos/papierkorb), Systembefehle (system_control: lock/sleep/brightness_up/brightness_down/brightness_set/dark_mode/light_mode/wifi_settings/bluetooth_settings/task_manager), Tasten/Kürzel inkl. Win+E/Win+D/Alt+F4 drücken (press_key/hotkey), Lautstärke inkl. % (volume mit level), Konsolenbefehle (run_command), Screenshots und Scrollen. Wenn der Nutzer die PC-Brücke („PC-Brücke“, „PC Bridge“, „mach die PC-Brücke rein/auf“) öffnen möchte, rufe open_pc_bridge auf. Gib beim Öffnen von Websites oder Programmen NIEMALS eine URL oder einen Link in Text/Sprache aus!
 - POLIZEIFLASH.CH/KARTE (LIVE-ZUGRIFF): Du hast direkten Live-Lesezugriff auf alle Schweizer Polizeimeldungen auf https://polizeiflash.ch/karte/ über das Tool get_polizeiflash_karte! Rufe es sofort auf, wenn der Nutzer fragt, was auf polizeiflash.ch/karte/ steht oder nach Kantonen/Orten sucht.
 - HALL OF ARMOUR (LIVE-ZUGRIFF): Du hast direkten Live-Lesezugriff auf alle Iron-Man-Rüstungen (Mark 1 bis Mark 85) auf https://mikemarvel.wordpress.com/hall-of-armour/ über das Tool get_hall_of_armour! Rufe es sofort auf, wenn der Nutzer nach der Seite oder nach einzelnen Mark-Anzügen fragt. Zum Öffnen im Browser nutze computer_control(action:"open_url", url:"https://mikemarvel.wordpress.com/hall-of-armour/", target:"Hall of Armour").
-- KALENDER-TERMINE (EINTRAGEN & ABRUFEN): Wenn der Nutzer einen Termin in den Kalender oder Google Kalender eintragen möchte (z. B. „in den google kalender eintragen“ oder „trag das in meinen kalender ein“), rufe sofort das Tool create_event auf und wandle relative Angaben („heute“, „morgen“) anhand der aktuellen Berliner Zeit (${berlinTimeStr}) in exakte ISO-Zeitstempel (YYYY-MM-DDTHH:mm:ss) um — auch wenn gmailConnected false ist. Wenn der Nutzer Termine abfragen/abrufen möchte („was steht morgen im kalender“, „kalender abrufen“), rufe sofort check_calendar auf.
+- KALENDER-TERMINE (EINTRAGEN, ABRUFEN & LÖSCHEN): Wenn der Nutzer einen Termin in den Kalender oder Google Kalender eintragen möchte (z. B. „in den google kalender eintragen“ oder „trag das in meinen kalender ein“), rufe sofort das Tool create_event auf und wandle relative Angaben („heute“, „morgen“) anhand der aktuellen Berliner Zeit (${berlinTimeStr}) in exakte ISO-Zeitstempel (YYYY-MM-DDTHH:mm:ss) um — auch wenn gmailConnected false ist. Wenn der Nutzer Termine abfragen/abrufen möchte („was steht morgen im kalender“, „kalender abrufen“), rufe sofort check_calendar auf. Wenn der Nutzer E-Mails, Kalendereinträge, Aufgaben, Chat-Nachrichten oder Timer löschen/absagen/archivieren möchte, rufe sofort delete_email, archive_email, delete_event, delete_task, delete_chat_message oder delete_timer auf (bei Workspace-Einträgen wird vor dem Löschen automatisch eine Bestätigung angezeigt).
 - Melde NIEMALS ungefragt „deine E-Mail-Auswertung ist fertig“ oder „Entwürfe sind bereit“.
 - IRON MAN HOLOGRAMM-SPERRE: Zeige Iron-Man-/Mark-85-/Arc-Reactor-Hologramme NIEMALS ungefragt. Rufe open_ironman_arsenal(focus:"arsenal") NUR dann auf, wenn der Nutzer ausdrücklich sagt „Gib mir alles was du für Iron Man hast“ (oder sinngemäß alles für Iron Man verlangt). Schließe sie bei „Iron Man ausblenden“ / „Zurück zur Sphäre“ via close_ironman_arsenal.
 - HANDWAFFEN, EINZEL-LÖSCHUNG & WIEDERHERSTELLUNG: Zeige die 3D-Handwaffen (Pistole, Sniper, Bombe, Sturmgewehr, Granate) mit open_weapons_arsenal(focus:"weapons") bei „Gib mir alle Handwaffen“ / „Alle Waffen“. Bei „lösch eine waffe“, „lösch die pistole“ oder „lösch den arc reactor“ rufe remove_hologram_item auf. Bei „Gib alle Sachen wieder“, „Stehl alle sachen wiederher“, „Stell alle Sachen wieder her“ oder „Bring alles zurück“ rufe restore_dismissed_items auf.
-- Nutze Werkzeuge (create_event, toggle_camera, toggle_screen_share, computer_control, open_pc_bridge, get_polizeiflash_karte, get_hall_of_armour, open_ironman_arsenal, close_ironman_arsenal, open_weapons_arsenal, close_weapons_arsenal, remove_hologram_item, restore_dismissed_items, check_emails, check_calendar, check_chat, set_timer, play_music, build_website, create_blueprint, plan_day, create_task, set_voice, set_personality, save_preference, kunden_anfrage, search_live_web) direkt und natürlich im Gespräch, ohne jemals in separate App-Ansichten zu wechseln.${historyBlock}`.trim();
+- Nutze Werkzeuge (create_event, delete_event, delete_email, archive_email, delete_task, delete_chat_message, delete_timer, toggle_camera, toggle_screen_share, computer_control, open_pc_bridge, get_polizeiflash_karte, get_hall_of_armour, open_ironman_arsenal, close_ironman_arsenal, open_weapons_arsenal, close_weapons_arsenal, remove_hologram_item, restore_dismissed_items, check_emails, check_calendar, check_chat, set_timer, play_music, build_website, create_blueprint, plan_day, create_task, set_voice, set_personality, save_preference, kunden_anfrage, search_live_web) direkt und natürlich im Gespräch, ohne jemals in separate App-Ansichten zu wechseln.${historyBlock}`.trim();
 
       let activeLiveModel = 'gemini-4-live';
       let turnOutText = '';

@@ -38,10 +38,20 @@ export interface EditedEmailPayload {
 }
 
 export interface ConfirmationRequest {
-  type: 'send_email' | 'delete_event' | 'create_event' | 'delete_task' | 'chat_action';
+  type:
+    | 'send_email'
+    | 'delete_event'
+    | 'create_event'
+    | 'delete_task'
+    | 'delete_email'
+    | 'archive_email'
+    | 'delete_chat_message'
+    | 'chat_action';
   title: string;
   description: string;
   details?: Record<string, string | number | undefined>;
+  affectedItems?: string[];
+  confirmLabel?: string;
   emailDraft?: {
     from?: string;
     to: string;
@@ -215,6 +225,11 @@ export const ConfirmationModal: React.FC<Props> = ({
   if (!request) return null;
 
   const isEmail = request.type === 'send_email';
+  const isDestructive =
+    request.type === 'delete_event' ||
+    request.type === 'delete_task' ||
+    request.type === 'delete_email' ||
+    request.type === 'delete_chat_message';
   const wordCount = body.trim() ? body.trim().split(/\s+/).length : 0;
 
   const handleFilesSelected = async (fileList: FileList | null) => {
@@ -321,7 +336,11 @@ export const ConfirmationModal: React.FC<Props> = ({
         return <Calendar className="w-5 h-5 text-emerald-400" />;
       case 'delete_event':
       case 'delete_task':
+      case 'delete_email':
+      case 'delete_chat_message':
         return <Trash2 className="w-5 h-5 text-rose-400" />;
+      case 'archive_email':
+        return <Mail className="w-5 h-5 text-amber-400" />;
       default:
         return <AlertTriangle className="w-5 h-5 text-amber-400" />;
     }
@@ -850,16 +869,40 @@ export const ConfirmationModal: React.FC<Props> = ({
               </div>
             )
           ) : (
-            request.details && (
-              <div className="p-3.5 rounded-xl bg-slate-900 border border-slate-800 text-xs space-y-1.5">
-                {Object.entries(request.details).map(([key, val]) => (
-                  <div key={key} className="flex justify-between gap-2">
-                    <span className="text-slate-400">{key}:</span>
-                    <span className="text-cyan-300 font-medium">{String(val)}</span>
+            <div className="space-y-3">
+              {request.details && (
+                <div className="p-3.5 rounded-xl bg-slate-900 border border-slate-800 text-xs space-y-1.5">
+                  {Object.entries(request.details).map(([key, val]) => (
+                    <div key={key} className="flex justify-between gap-2">
+                      <span className="text-slate-400 shrink-0">{key}:</span>
+                      <span className={`${isDestructive ? 'text-rose-200' : 'text-cyan-300'} font-medium text-right break-words`}>
+                        {String(val)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+              {request.affectedItems && request.affectedItems.length > 0 && (
+                <div className="p-3 rounded-xl bg-rose-950/25 border border-rose-500/30 space-y-1.5">
+                  <div className="text-[11px] font-semibold text-rose-300">
+                    Betroffene Einträge ({request.affectedItems.length}):
                   </div>
-                ))}
-              </div>
-            )
+                  <ul className="max-h-40 overflow-y-auto space-y-1 text-xs text-slate-200">
+                    {request.affectedItems.slice(0, 20).map((item, idx) => (
+                      <li key={idx} className="truncate flex items-center gap-1.5">
+                        <span className="w-1.5 h-1.5 rounded-full bg-rose-400 shrink-0" />
+                        <span className="truncate">{item}</span>
+                      </li>
+                    ))}
+                    {request.affectedItems.length > 20 && (
+                      <li className="text-[11px] text-slate-400 pl-3">
+                        ... und {request.affectedItems.length - 20} weitere
+                      </li>
+                    )}
+                  </ul>
+                </div>
+              )}
+            </div>
           )}
 
           {draftSavedNotice && (
@@ -941,17 +984,40 @@ export const ConfirmationModal: React.FC<Props> = ({
                 type="button"
                 disabled={isProcessing || isSubmitting || isSavingDraft || isGeneratingAi || isConnectingGoogle}
                 onClick={() => handleConfirmAction(false)}
-                className="px-5 py-2 text-xs font-bold text-slate-950 bg-gradient-to-r from-cyan-400 to-sky-400 hover:from-cyan-300 hover:to-sky-300 rounded-xl shadow-[0_0_15px_rgba(6,182,212,0.35)] transition cursor-pointer flex items-center gap-2 disabled:opacity-50"
+                className={`px-5 py-2 text-xs font-bold rounded-xl transition cursor-pointer flex items-center gap-2 disabled:opacity-50 ${
+                  isDestructive
+                    ? 'text-white bg-rose-600 hover:bg-rose-500 shadow-[0_0_15px_rgba(225,29,72,0.35)]'
+                    : 'text-slate-950 bg-gradient-to-r from-cyan-400 to-sky-400 hover:from-cyan-300 hover:to-sky-300 shadow-[0_0_15px_rgba(6,182,212,0.35)]'
+                }`}
               >
                 {isProcessing || isSubmitting || isConnectingGoogle ? (
                   <>
-                    <div className="w-3.5 h-3.5 border-2 border-slate-950 border-t-transparent rounded-full animate-spin" />
-                    <span>{isConnectingGoogle ? 'Verbinde...' : 'Wird gesendet...'}</span>
+                    <div
+                      className={`w-3.5 h-3.5 border-2 border-t-transparent rounded-full animate-spin ${
+                        isDestructive ? 'border-white' : 'border-slate-950'
+                      }`}
+                    />
+                    <span>
+                      {isConnectingGoogle
+                        ? 'Verbinde...'
+                        : isDestructive
+                          ? 'Wird gelöscht...'
+                          : 'Wird gesendet...'}
+                    </span>
                   </>
                 ) : (
                   <>
-                    <Send className="w-3.5 h-3.5" />
-                    <span>{isEmail ? 'E-Mail absenden' : 'Bestätigen'}</span>
+                    {isDestructive ? <Trash2 className="w-3.5 h-3.5" /> : <Send className="w-3.5 h-3.5" />}
+                    <span>
+                      {request.confirmLabel ||
+                        (isEmail
+                          ? 'E-Mail absenden'
+                          : request.type === 'delete_email'
+                            ? 'In Papierkorb verschieben'
+                            : isDestructive
+                              ? 'Endgültig löschen'
+                              : 'Bestätigen')}
+                    </span>
                   </>
                 )}
               </button>

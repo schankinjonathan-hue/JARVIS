@@ -36,16 +36,24 @@ import {
   EmailMessage,
   markEmailAsRead,
   archiveEmail,
+  trashEmail,
   extractRecentContacts,
   resolveContactEmailByName,
   findMatchingEmailForReply,
+  findMatchingEmails,
 } from './services/gmail';
-import { listCalendarEvents, CalendarEvent } from './services/calendar';
+import {
+  listCalendarEvents,
+  deleteCalendarEvent,
+  findMatchingCalendarEvents,
+  CalendarEvent,
+} from './services/calendar';
 import {
   listGoogleTasks,
   createGoogleTask,
   toggleGoogleTaskStatus,
   deleteGoogleTask,
+  findMatchingTasks,
   GoogleTask,
 } from './services/tasks';
 import {
@@ -151,6 +159,12 @@ import {
 } from './services/computerControl';
 import { PcBridgeModal } from './components/PcBridgeModal';
 import { LiveDocumentWriter, type LiveDocumentState } from './components/LiveDocumentWriter';
+import { JarvisToolsHub } from './components/JarvisToolsHub';
+import {
+  detectJarvisToolIntent,
+  JARVIS_TOOLS_CATALOG,
+  type JarvisToolId,
+} from './services/jarvisTools';
 
 import {
   ArrowLeft,
@@ -180,6 +194,7 @@ import {
   PhoneCall,
   Smartphone,
   SlidersHorizontal,
+  Wrench,
 } from 'lucide-react';
 
 const CAMERA_SPREAD_GESTURE_OPTIONS: TwoHandZoomOptions = {
@@ -211,7 +226,9 @@ export default function App() {
   });
 
   // Tab State
-  const [activeTab, setActiveTab] = useState<'core' | 'briefing' | 'emails' | 'calendar' | 'chat' | 'music' | 'learning' | 'tasks' | 'android' | 'voice'>('core');
+  const [activeTab, setActiveTab] = useState<'core' | 'briefing' | 'emails' | 'calendar' | 'chat' | 'music' | 'learning' | 'tasks' | 'android' | 'voice' | 'tools'>('core');
+  const [selectedToolId, setSelectedToolId] = useState<JarvisToolId>('translator');
+  const [toolsShowOverview, setToolsShowOverview] = useState(false);
 
   // Core Command Bar & Collapsible Chat Feed State
   const [coreChatInput, setCoreChatInput] = useState('');
@@ -2341,6 +2358,31 @@ export default function App() {
           return;
         }
 
+        // Instant zero-latency launcher for the 10 new J.A.R.V.I.S. tools
+        if (
+          /^(?:(?:öffne|oeffne|zeig(?:e)?|starte)\s+(?:alle\s+)?(?:die\s+)?(?:10\s+)?(?:neuen\s+)?(?:tools|werkzeuge|kommando[-\s]?center)|tools\s+übersicht|alle\s+10\s+tools)[!.]?$/i.test(
+            cleanLower
+          )
+        ) {
+          setToolsShowOverview(true);
+          setActiveTab('tools');
+          playJarvisActionComplete();
+          voiceApiRef.current.speakText('Kommando-Center mit allen 10 neuen Fähigkeiten geöffnet.');
+          return;
+        }
+        const matchedToolId = detectJarvisToolIntent(trimmedText);
+        if (matchedToolId) {
+          const toolMeta = JARVIS_TOOLS_CATALOG.find((t) => t.id === matchedToolId);
+          setSelectedToolId(matchedToolId);
+          setToolsShowOverview(false);
+          setActiveTab('tools');
+          playJarvisActionComplete();
+          voiceApiRef.current.speakText(
+            toolMeta ? `${toolMeta.label} geöffnet.` : 'Tool geöffnet.'
+          );
+          return;
+        }
+
         // Instant zero-latency Timer command
         const timerMatch = cleanLower.match(
           /(?:stelle|stell|setze|starte|mach)?\s*(?:einen\s+)?(?:timer|wecker|countdown)(?:\s+(?:auf|für))?\s+(\d+(?:[.,]\d+)?)\s*(sekunden|sekunde|sek|minuten|minute|min|stunden|stunde|std)\b(?:\s+(?:für|wegen)\s+(.+))?/i
@@ -4458,6 +4500,15 @@ export default function App() {
               } else if (actType === 'create_event') {
                 handleTriggerAction(act);
               } else if (
+                actType === 'delete_email' ||
+                actType === 'archive_email' ||
+                actType === 'delete_event' ||
+                actType === 'delete_task' ||
+                actType === 'delete_chat_message' ||
+                actType === 'delete_timer'
+              ) {
+                handleTriggerAction(act);
+              } else if (
                 actType === 'compose_email' ||
                 actType === 'draft_email' ||
                 actType === 'send_email'
@@ -4560,6 +4611,16 @@ export default function App() {
                   setLearningInitialTab('personality');
                 }
                 setActiveTab('learning');
+                playJarvisActionComplete();
+              } else if (actType === 'open_tools') {
+                const candidate = act.payload?.toolId as JarvisToolId | undefined;
+                if (candidate && JARVIS_TOOLS_CATALOG.some((t) => t.id === candidate)) {
+                  setSelectedToolId(candidate);
+                  setToolsShowOverview(false);
+                } else {
+                  setToolsShowOverview(true);
+                }
+                setActiveTab('tools');
                 playJarvisActionComplete();
               } else if (actType === 'new_chat') {
                 removeStreamingBubbleIfAny();
@@ -5444,6 +5505,318 @@ export default function App() {
           ]);
         }
       })();
+    } else if (type === 'delete_email' || type === 'archive_email') {
+      const mode: 'trash' | 'archive' =
+        type === 'archive_email' || act.payload?.mode === 'archive' ? 'archive' : 'trash';
+      const query = String(act.payload?.query || act.description || act.title || '').trim();
+      (async () => {
+        try {
+          const token = await getAccessToken();
+          if (!token) {
+            const msg = 'Bitte verbinde zuerst oben rechts dein Google-Konto, damit ich auf Gmail zugreifen kann.';
+            voice.speakText(msg);
+            appendMessagesToChat(targetChatId, [
+              { id: createUniqueMessageId('jarvis'), sender: 'jarvis', text: msg, timestamp: new Date().toISOString() },
+            ]);
+            return;
+          }
+          let pool = emails;
+          if (!pool.length) {
+            pool = await listEmails(30);
+            setEmails(pool);
+          }
+          const matches = findMatchingEmails(query, pool, {
+            emailId: act.payload?.emailId,
+            sender: act.payload?.sender,
+            subject: act.payload?.subject,
+            category: act.payload?.category,
+            unreadOnly: Boolean(act.payload?.unreadOnly),
+            readOnly: Boolean(act.payload?.readOnly),
+            bulk: Boolean(act.payload?.bulk),
+          });
+          if (matches.length === 0) {
+            const msg = 'Ich konnte keine passende E-Mail in deinem Posteingang finden.';
+            voice.speakText(msg);
+            appendMessagesToChat(targetChatId, [
+              { id: createUniqueMessageId('jarvis'), sender: 'jarvis', text: msg, timestamp: new Date().toISOString() },
+            ]);
+            return;
+          }
+          const isBulk = matches.length > 1;
+          const verb = mode === 'archive' ? 'archivieren' : 'in den Papierkorb verschieben';
+          voice.speakText(
+            isBulk
+              ? `Ich habe ${matches.length} E-Mails gefunden. Bitte bestätige kurz, ob ich sie ${verb} soll.`
+              : `Ich habe die E-Mail "${matches[0].subject}" gefunden. Bitte bestätige kurz, ob ich sie ${verb} soll.`
+          );
+          setConfirmationReq({
+            type: mode === 'archive' ? 'archive_email' : 'delete_email',
+            title: isBulk
+              ? `${matches.length} E-Mails ${mode === 'archive' ? 'archivieren' : 'in den Papierkorb verschieben'}`
+              : mode === 'archive'
+                ? 'E-Mail archivieren'
+                : 'E-Mail in den Papierkorb verschieben',
+            description: isBulk
+              ? `Möchtest du diese ${matches.length} E-Mails wirklich ${verb}?`
+              : `Möchtest du diese E-Mail wirklich ${verb}?`,
+            details: isBulk
+              ? undefined
+              : {
+                  Betreff: matches[0].subject,
+                  Von: matches[0].from,
+                },
+            affectedItems: isBulk ? matches.map((m) => `${m.senderName}: ${m.subject}`) : undefined,
+            confirmLabel: mode === 'archive' ? (isBulk ? `${matches.length} archivieren` : 'Archivieren') : isBulk ? `${matches.length} löschen` : 'In Papierkorb',
+            onConfirm: async () => {
+              for (const m of matches) {
+                if (mode === 'archive') {
+                  await archiveEmail(m.id);
+                } else {
+                  await trashEmail(m.id);
+                }
+              }
+              const ids = new Set(matches.map((m) => m.id));
+              setEmails((prev) => prev.filter((e) => !ids.has(e.id)));
+              setSentEmails((prev) => prev.filter((e) => !ids.has(e.id)));
+              playJarvisActionComplete();
+              const doneMsg =
+                mode === 'archive'
+                  ? `${matches.length} E-Mail(s) archiviert.`
+                  : `${matches.length} E-Mail(s) in den Papierkorb verschoben.`;
+              showAppToast(doneMsg, 'success');
+              appendMessagesToChat(targetChatId, [
+                { id: createUniqueMessageId('jarvis'), sender: 'jarvis', text: doneMsg, timestamp: new Date().toISOString() },
+              ]);
+            },
+          });
+        } catch (err: any) {
+          const msg = err?.message || 'E-Mail konnte nicht gelöscht werden.';
+          voice.speakText(msg);
+          showAppToast(msg, 'error');
+        }
+      })();
+    } else if (type === 'delete_event') {
+      const query = String(act.payload?.query || act.payload?.title || act.description || '').trim();
+      (async () => {
+        try {
+          const token = await getAccessToken();
+          if (!token) {
+            const msg = 'Bitte verbinde zuerst oben rechts dein Google-Konto, um Kalendereinträge zu löschen.';
+            voice.speakText(msg);
+            appendMessagesToChat(targetChatId, [
+              { id: createUniqueMessageId('jarvis'), sender: 'jarvis', text: msg, timestamp: new Date().toISOString() },
+            ]);
+            return;
+          }
+          let pool = calendarEvents;
+          if (!pool.length) {
+            pool = await listCalendarEvents(30);
+            setCalendarEvents(pool);
+          }
+          const matches = findMatchingCalendarEvents(query, pool, {
+            eventId: act.payload?.eventId,
+            title: act.payload?.title,
+            date: act.payload?.date,
+            time: act.payload?.time,
+            bulk: Boolean(act.payload?.bulk),
+          });
+          if (matches.length === 0) {
+            const msg = 'Ich konnte keinen passenden Termin in deinem Google Kalender finden.';
+            voice.speakText(msg);
+            appendMessagesToChat(targetChatId, [
+              { id: createUniqueMessageId('jarvis'), sender: 'jarvis', text: msg, timestamp: new Date().toISOString() },
+            ]);
+            return;
+          }
+          const fmtEvTime = (ev: CalendarEvent) => {
+            const raw = ev.start?.dateTime || ev.start?.date || '';
+            if (!raw) return 'Unbekannt';
+            const d = new Date(raw);
+            if (Number.isNaN(d.getTime())) return raw;
+            return ev.start?.dateTime
+              ? d.toLocaleString('de-DE', { dateStyle: 'short', timeStyle: 'short' })
+              : `${d.toLocaleDateString('de-DE')} (Ganztägig)`;
+          };
+          const isBulk = matches.length > 1;
+          voice.speakText(
+            isBulk
+              ? `Ich habe ${matches.length} Termine gefunden. Bitte bestätige kurz, ob ich sie löschen soll.`
+              : `Ich habe den Termin "${matches[0].summary}" gefunden. Bitte bestätige kurz, ob ich ihn löschen soll.`
+          );
+          setConfirmationReq({
+            type: 'delete_event',
+            title: isBulk ? `${matches.length} Kalendereinträge löschen` : 'Kalendertermin löschen',
+            description: isBulk
+              ? `Möchtest du diese ${matches.length} Termine wirklich dauerhaft aus Google Calendar löschen?`
+              : `Möchtest du den Termin "${matches[0].summary}" dauerhaft aus deinem Google Kalender löschen?`,
+            details: isBulk
+              ? undefined
+              : {
+                  Termin: matches[0].summary,
+                  Start: fmtEvTime(matches[0]),
+                  ...(matches[0].location ? { Ort: matches[0].location } : {}),
+                },
+            affectedItems: isBulk ? matches.map((ev) => `${ev.summary} (${fmtEvTime(ev)})`) : undefined,
+            confirmLabel: isBulk ? `${matches.length} Termine löschen` : 'Termin löschen',
+            onConfirm: async () => {
+              for (const ev of matches) {
+                await deleteCalendarEvent(ev.id);
+              }
+              const ids = new Set(matches.map((ev) => ev.id));
+              setCalendarEvents((prev) => prev.filter((ev) => !ids.has(ev.id)));
+              playJarvisActionComplete();
+              const doneMsg = `${matches.length} Kalendereintrag/-einträge gelöscht.`;
+              showAppToast(doneMsg, 'success');
+              appendMessagesToChat(targetChatId, [
+                { id: createUniqueMessageId('jarvis'), sender: 'jarvis', text: doneMsg, timestamp: new Date().toISOString() },
+              ]);
+            },
+          });
+        } catch (err: any) {
+          const msg = err?.message || 'Termin konnte nicht gelöscht werden.';
+          voice.speakText(msg);
+          showAppToast(msg, 'error');
+        }
+      })();
+    } else if (type === 'delete_task') {
+      const query = String(act.payload?.query || act.payload?.title || act.description || '').trim();
+      (async () => {
+        try {
+          const token = await getAccessToken();
+          if (!token) {
+            const msg = 'Bitte verbinde zuerst oben rechts dein Google-Konto, um Aufgaben zu löschen.';
+            voice.speakText(msg);
+            appendMessagesToChat(targetChatId, [
+              { id: createUniqueMessageId('jarvis'), sender: 'jarvis', text: msg, timestamp: new Date().toISOString() },
+            ]);
+            return;
+          }
+          let pool = tasks;
+          if (!pool.length) {
+            pool = await listGoogleTasks();
+            setTasks(pool);
+          }
+          const matches = findMatchingTasks(query, pool, {
+            taskId: act.payload?.taskId,
+            title: act.payload?.title,
+            completedOnly: Boolean(act.payload?.completedOnly),
+            bulk: Boolean(act.payload?.bulk),
+          });
+          if (matches.length === 0) {
+            const msg = 'Ich konnte keine passende Aufgabe in Google Tasks finden.';
+            voice.speakText(msg);
+            appendMessagesToChat(targetChatId, [
+              { id: createUniqueMessageId('jarvis'), sender: 'jarvis', text: msg, timestamp: new Date().toISOString() },
+            ]);
+            return;
+          }
+          const isBulk = matches.length > 1;
+          voice.speakText(
+            isBulk
+              ? `Ich habe ${matches.length} Aufgaben gefunden. Bitte bestätige kurz das Löschen.`
+              : `Ich habe die Aufgabe "${matches[0].title}" gefunden. Bitte bestätige kurz das Löschen.`
+          );
+          setConfirmationReq({
+            type: 'delete_task',
+            title: isBulk ? `${matches.length} Aufgaben löschen` : 'Aufgabe löschen',
+            description: isBulk
+              ? `Möchtest du diese ${matches.length} Aufgaben dauerhaft aus Google Tasks löschen?`
+              : `Möchtest du die Aufgabe "${matches[0].title}" dauerhaft löschen?`,
+            details: isBulk ? undefined : { Aufgabe: matches[0].title },
+            affectedItems: isBulk ? matches.map((tItem) => tItem.title) : undefined,
+            confirmLabel: isBulk ? `${matches.length} Aufgaben löschen` : 'Aufgabe löschen',
+            onConfirm: async () => {
+              for (const tItem of matches) {
+                await deleteGoogleTask(tItem.id);
+              }
+              const ids = new Set(matches.map((tItem) => tItem.id));
+              setTasks((prev) => prev.filter((tItem) => !ids.has(tItem.id)));
+              playJarvisActionComplete();
+              const doneMsg = `${matches.length} Aufgabe(n) gelöscht.`;
+              showAppToast(doneMsg, 'success');
+              appendMessagesToChat(targetChatId, [
+                { id: createUniqueMessageId('jarvis'), sender: 'jarvis', text: doneMsg, timestamp: new Date().toISOString() },
+              ]);
+            },
+          });
+        } catch (err: any) {
+          const msg = err?.message || 'Aufgabe konnte nicht gelöscht werden.';
+          voice.speakText(msg);
+          showAppToast(msg, 'error');
+        }
+      })();
+    } else if (type === 'delete_chat_message') {
+      const q = String(act.payload?.query || '').trim().toLowerCase();
+      const targetSpaceName = String(act.payload?.spaceName || '').trim().toLowerCase();
+      const targetSender = String(act.payload?.sender || '').trim().toLowerCase();
+      (async () => {
+        try {
+          const { listChatSpaces, listSpaceMessages, deleteChatMessage } = await import('./services/googleChat');
+          const spaces = await listChatSpaces();
+          const chosenSpace =
+            (targetSpaceName &&
+              spaces.find((s) => (s.displayName || s.name).toLowerCase().includes(targetSpaceName))) ||
+            spaces[0];
+          if (!chosenSpace) {
+            voice.speakText('Kein Google-Chat-Bereich gefunden.');
+            return;
+          }
+          const msgs = await listSpaceMessages(chosenSpace.name);
+          const candidate =
+            msgs
+              .slice()
+              .reverse()
+              .find((m) => {
+                const txt = (m.text || m.formattedText || '').toLowerCase();
+                const snd = (m.sender?.displayName || '').toLowerCase();
+                if (q && !txt.includes(q)) return false;
+                if (targetSender && !snd.includes(targetSender)) return false;
+                return true;
+              }) || null;
+          if (!candidate) {
+            voice.speakText('Ich konnte keine passende Google-Chat-Nachricht finden.');
+            return;
+          }
+          voice.speakText('Ich habe die Chat-Nachricht gefunden. Bitte bestätige kurz das Löschen.');
+          setConfirmationReq({
+            type: 'delete_chat_message',
+            title: 'Google-Chat-Nachricht löschen',
+            description: 'Möchtest du diese Nachricht dauerhaft aus Google Chat entfernen?',
+            details: {
+              Bereich: chosenSpace.displayName || chosenSpace.name,
+              Absender: candidate.sender?.displayName || 'Unbekannt',
+              Inhalt: candidate.text || '(Anhang)',
+            },
+            confirmLabel: 'Nachricht löschen',
+            onConfirm: async () => {
+              await deleteChatMessage(candidate.name);
+              playJarvisActionComplete();
+              showAppToast('Google-Chat-Nachricht gelöscht.', 'success');
+            },
+          });
+        } catch (err: any) {
+          const msg = err?.message || 'Google-Chat-Nachricht konnte nicht gefunden oder gelöscht werden.';
+          voice.speakText(msg);
+          showAppToast(msg, 'error');
+        }
+      })();
+    } else if (type === 'delete_timer') {
+      const wantAll = Boolean(act.payload?.all);
+      const label = String(act.payload?.label || act.payload?.query || '').trim().toLowerCase();
+      const targets = wantAll || !label
+        ? activeTimers
+        : activeTimers.filter((tm) => tm.label.toLowerCase().includes(label));
+      if (targets.length === 0) {
+        voice.speakText('Es läuft aktuell kein passender Timer.');
+      } else {
+        targets.forEach((tm) => handleCancelTimer(tm.id));
+        playJarvisActionComplete();
+        voice.speakText(
+          targets.length === 1
+            ? `Timer "${targets[0].label}" wurde gestoppt.`
+            : `${targets.length} Timer wurden gestoppt.`
+        );
+      }
     } else if (type === 'play_music') {
       let query = act.payload?.query || act.payload?.trackTitle || '';
       query = query.replace(/\s+(ab|bitte|jetzt)$/i, '').trim();
@@ -5598,6 +5971,16 @@ export default function App() {
       }
       setActiveTab('learning');
       voice.speakText('Vorlieben und Skills geöffnet.');
+    } else if (type === 'open_tools') {
+      const candidate = act.payload?.toolId as JarvisToolId | undefined;
+      if (candidate && JARVIS_TOOLS_CATALOG.some((t) => t.id === candidate)) {
+        setSelectedToolId(candidate);
+        setToolsShowOverview(false);
+      } else {
+        setToolsShowOverview(true);
+      }
+      setActiveTab('tools');
+      voice.speakText('Kommando-Center geöffnet.');
     } else if (type === 'kunden_anfrage') {
       void executeKundenAnfrageInChat({
         inquiryText: act.payload?.inquiryText || act.description || act.title || '',
@@ -5954,6 +6337,17 @@ export default function App() {
       return;
     }
     if (t === 'open_learning') { setActiveTab('learning'); return; }
+    if (t === 'open_tools') {
+      const candidate = act.payload?.toolId as JarvisToolId | undefined;
+      if (candidate && JARVIS_TOOLS_CATALOG.some((tItem) => tItem.id === candidate)) {
+        setSelectedToolId(candidate);
+        setToolsShowOverview(false);
+      } else {
+        setToolsShowOverview(true);
+      }
+      setActiveTab('tools');
+      return;
+    }
     handleTriggerAction(act);
   };
 
@@ -6121,6 +6515,21 @@ export default function App() {
     }
   };
 
+  const handleTrashEmail = async (emailId: string) => {
+    try {
+      await trashEmail(emailId);
+      setEmails((prev) => prev.filter((e) => e.id !== emailId));
+      setSentEmails((prev) => prev.filter((e) => e.id !== emailId));
+      addActionLog('email_triaged', 'E-Mail in den Papierkorb verschoben');
+      setActionLogs(loadActionLogs());
+      playJarvisActionComplete();
+      showAppToast('E-Mail in den Papierkorb verschoben.', 'success');
+    } catch (err: any) {
+      showAppToast(err?.message || 'E-Mail konnte nicht in den Papierkorb verschoben werden.', 'error');
+      throw err;
+    }
+  };
+
   const handleToggleTask = async (id: string, currentStatus: 'needsAction' | 'completed') => {
     const newStatus = currentStatus === 'completed' ? 'needsAction' : 'completed';
     setTasks((prev) =>
@@ -6157,7 +6566,10 @@ export default function App() {
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col font-sans selection:bg-cyan-500 selection:text-slate-950">
       {/* Top-Left Minimal 3-Line Menu Trigger & Quick New Chat */}
-      <HeaderNav onOpenDrawer={() => setIsDrawerOpen(true)} onNewChat={handleNewChat} />
+      <HeaderNav
+        onOpenDrawer={() => setIsDrawerOpen(true)}
+        onNewChat={handleNewChat}
+      />
 
       {/* Corner 3-Line Menu Drawer: Workspace Switcher, Camera Toggle, Account & Chat History */}
       <ChatHistoryDrawer
@@ -6624,6 +7036,7 @@ export default function App() {
                   },
                   { id: 'chat', label: 'Google Chat', icon: MessagesSquare },
                   { id: 'music', label: 'Musik', icon: Music },
+                  { id: 'tools', label: 'Tools (10)', icon: Wrench },
                   { id: 'voice', label: 'Sprache', icon: PhoneCall },
                   { id: 'android', label: 'Android', icon: Smartphone },
                   { id: 'learning', label: 'Einstellungen', icon: SlidersHorizontal },
@@ -6740,6 +7153,8 @@ export default function App() {
             onEmailSent={refreshSentEmailsQuietly}
             onMarkAsRead={handleMarkEmailRead}
             onArchiveEmail={handleArchiveEmail}
+            onTrashEmail={handleTrashEmail}
+            onRequestDeleteEmails={(req) => setConfirmationReq(req)}
           />
         )}
 
@@ -6871,6 +7286,19 @@ export default function App() {
             onSendTextTurn={liveVoice.sendTextTurn}
             onClearTranscript={liveVoice.clearTranscript}
             onOpenSphere={() => setActiveTab('core')}
+          />
+        )}
+
+        {activeTab === 'tools' && (
+          <JarvisToolsHub
+            initialToolId={selectedToolId}
+            initialShowOverview={toolsShowOverview}
+            onToolChange={(id) => {
+              setSelectedToolId(id);
+              setToolsShowOverview(false);
+            }}
+            onSpeak={(text) => voice.speakText(text)}
+            onAddTask={async (title, opts) => handleAddTask(title, opts)}
           />
         )}
 

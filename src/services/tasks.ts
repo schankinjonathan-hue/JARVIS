@@ -189,3 +189,53 @@ export const deleteGoogleTask = async (taskId: string): Promise<void> => {
     throw new Error(errorData.error?.message || 'Aufgabe konnte nicht gelöscht werden.');
   }
 };
+
+export function findMatchingTasks(
+  query: string,
+  tasks: GoogleTask[],
+  opts?: { taskId?: string; title?: string; completedOnly?: boolean; bulk?: boolean }
+): GoogleTask[] {
+  if (!tasks.length) return [];
+
+  if (opts?.taskId) {
+    const exact = tasks.find((t) => t.id === opts.taskId);
+    if (exact) return [exact];
+  }
+
+  let pool = tasks.slice();
+  if (opts?.completedOnly) {
+    pool = pool.filter((t) => t.status === 'completed');
+    if (opts.bulk && !query.trim() && !opts.title) return pool;
+  }
+
+  const rawSearch = [query, opts?.title].filter(Boolean).join(' ').trim().toLowerCase();
+  const tokens = rawSearch
+    .replace(
+      /(?:^|[\s,.;:!?])(?:lösch(?:e|en)?|loesch(?:e|en)?|entfern(?:e|en)?|streich(?:e|en)?|aufgabe(?:n)?|task(?:s)?|todo|to-?do|alle|die|der|den|das|meine|erledigte(?:n)?|abgehakte(?:n)?|bitte|mal|aus|liste|google)(?=$|[\s,.;:!?])/gi,
+      ' '
+    )
+    .split(/\s+/)
+    .map((t) => t.trim())
+    .filter((t) => t.length >= 2);
+
+  if (tokens.length === 0) {
+    return opts?.bulk && opts?.completedOnly ? pool : [];
+  }
+
+  const scored = pool
+    .map((t) => {
+      const hay = `${t.title || ''} ${t.notes || ''}`.toLowerCase();
+      let score = 0;
+      for (const token of tokens) {
+        if ((t.title || '').toLowerCase().includes(token)) score += 5;
+        else if (hay.includes(token)) score += 1;
+      }
+      return { task: t, score };
+    })
+    .filter((item) => item.score > 0)
+    .sort((a, b) => b.score - a.score);
+
+  if (scored.length === 0) return [];
+  if (opts?.bulk) return scored.map((s) => s.task);
+  return [scored[0].task];
+}

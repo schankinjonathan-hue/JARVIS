@@ -11,6 +11,12 @@ export interface Mark85FinishMaterialSet {
   silver: THREE.MeshPhysicalMaterial;
   core: THREE.MeshStandardMaterial;
   eye: THREE.MeshStandardMaterial;
+  weaponGunmetal: THREE.MeshPhysicalMaterial;
+  weaponCarbon: THREE.MeshPhysicalMaterial;
+  weaponTitanium: THREE.MeshPhysicalMaterial;
+  weaponBrass: THREE.MeshPhysicalMaterial;
+  weaponCoil: THREE.MeshStandardMaterial;
+  weaponCore: THREE.MeshStandardMaterial;
   yellowBody: THREE.MeshPhysicalMaterial;
   yellowCrease: THREE.MeshPhysicalMaterial;
   yellowCore: THREE.MeshStandardMaterial;
@@ -379,52 +385,67 @@ function getEdgeLineMaterialForShell(shellMat: THREE.Material): THREE.LineBasicM
   return mat;
 }
 
-export function createMark85FinishMaterials(): Mark85FinishMaterialSet {
+export function createMark85FinishMaterials(
+  textures?: Mark85PbrTextureSet | null
+): Mark85FinishMaterialSet {
   // Metallic crimson-red lacquer armor matching the attached Mark 85 reference
   const red = new THREE.MeshPhysicalMaterial({
-    color: 0x960e19,
+    color: 0x9b0f1b,
     metalness: 0.90,
-    roughness: 0.22,
+    roughness: 0.24,
+    bumpMap: textures?.armorBumpMap || null,
+    bumpScale: 0.008,
+    roughnessMap: textures?.armorRoughnessMap || null,
     clearcoat: 1.0,
     clearcoatRoughness: 0.08,
-    envMapIntensity: 1.35,
+    envMapIntensity: 1.45,
   });
 
   // Champagne-titanium gold plates matching bicep, shoulder, thigh & faceplate
   const gold = new THREE.MeshPhysicalMaterial({
-    color: 0xcdb57b,
+    color: 0xd4bb7e,
     metalness: 0.94,
-    roughness: 0.19,
+    roughness: 0.21,
+    bumpMap: textures?.armorBumpMap || null,
+    bumpScale: 0.007,
+    roughnessMap: textures?.armorRoughnessMap || null,
     clearcoat: 0.85,
     clearcoatRoughness: 0.14,
-    envMapIntensity: 1.4,
+    envMapIntensity: 1.5,
   });
 
   // Dark brushed titanium-gunmetal under-frame, oblique ribs & joints
   const gunmetal = new THREE.MeshPhysicalMaterial({
-    color: 0x373d47,
+    color: 0x353b46,
     metalness: 0.84,
-    roughness: 0.36,
+    roughness: 0.42,
+    bumpMap: textures?.frameBumpMap || null,
+    bumpScale: 0.011,
+    roughnessMap: textures?.frameRoughnessMap || null,
     clearcoat: 0.25,
     clearcoatRoughness: 0.28,
-    envMapIntensity: 1.1,
+    envMapIntensity: 1.18,
   });
 
   // Brushed silver reactor bezel & trim accents
   const silver = new THREE.MeshPhysicalMaterial({
-    color: 0xbac3cf,
-    metalness: 0.92,
-    roughness: 0.20,
+    color: 0xc4cdd8,
+    metalness: 0.93,
+    roughness: 0.22,
+    bumpMap: textures?.weaponBumpMap || null,
+    bumpScale: 0.006,
+    roughnessMap: textures?.weaponRoughnessMap || null,
     clearcoat: 0.65,
     clearcoatRoughness: 0.12,
-    envMapIntensity: 1.35,
+    envMapIntensity: 1.45,
   });
 
-  // Brilliant white-cyan glowing Arc Reactor & repulsors
+  // Brilliant white-cyan glowing Arc Reactor & repulsors (tuned for UnrealBloomPass)
   const core = new THREE.MeshStandardMaterial({
-    color: 0xf2fdff,
-    emissive: 0x96eeff,
-    emissiveIntensity: 3.1,
+    color: 0xf4feff,
+    emissive: 0x7ce8ff,
+    emissiveIntensity: 2.35,
+    toneMapped: false,
     roughness: 0.1,
     metalness: 0.0,
   });
@@ -432,9 +453,78 @@ export function createMark85FinishMaterials(): Mark85FinishMaterialSet {
   // Crisp warm-white illuminated eye slits
   const eye = new THREE.MeshStandardMaterial({
     color: 0xfffdf2,
-    emissive: 0xffe8a6,
-    emissiveIntensity: 2.7,
+    emissive: 0xffe49c,
+    emissiveIntensity: 2.05,
+    toneMapped: false,
     roughness: 0.12,
+    metalness: 0.0,
+  });
+
+  // Tactical PBR Weapons: machined brushed gunmetal, carbon-fiber grip, anodized titanium, brass trim, coils & plasma core
+  const weaponGunmetal = new THREE.MeshPhysicalMaterial({
+    color: 0x363e4a,
+    metalness: 0.88,
+    roughness: 0.36,
+    bumpMap: textures?.weaponBumpMap || null,
+    bumpScale: 0.012,
+    roughnessMap: textures?.weaponRoughnessMap || null,
+    clearcoat: 0.42,
+    clearcoatRoughness: 0.22,
+    envMapIntensity: 1.4,
+  });
+
+  const weaponCarbon = new THREE.MeshPhysicalMaterial({
+    color: 0x20252e,
+    metalness: 0.24,
+    roughness: 0.54,
+    bumpMap: textures?.carbonBumpMap || null,
+    bumpScale: 0.016,
+    roughnessMap: textures?.carbonRoughnessMap || null,
+    clearcoat: 0.18,
+    clearcoatRoughness: 0.38,
+    envMapIntensity: 0.95,
+  });
+
+  const weaponTitanium = new THREE.MeshPhysicalMaterial({
+    color: 0x9aa6b8,
+    metalness: 0.95,
+    roughness: 0.21,
+    bumpMap: textures?.weaponBumpMap || null,
+    bumpScale: 0.008,
+    roughnessMap: textures?.weaponRoughnessMap || null,
+    clearcoat: 0.72,
+    clearcoatRoughness: 0.12,
+    envMapIntensity: 1.55,
+  });
+
+  const weaponBrass = new THREE.MeshPhysicalMaterial({
+    color: 0xb99658,
+    metalness: 0.92,
+    roughness: 0.28,
+    bumpMap: textures?.coilBumpMap || null,
+    bumpScale: 0.010,
+    clearcoat: 0.55,
+    clearcoatRoughness: 0.18,
+    envMapIntensity: 1.42,
+  });
+
+  const weaponCoil = new THREE.MeshStandardMaterial({
+    color: 0xdcf4ff,
+    emissive: 0x38bdf8,
+    emissiveIntensity: 1.55,
+    bumpMap: textures?.coilBumpMap || null,
+    bumpScale: 0.012,
+    toneMapped: false,
+    metalness: 0.45,
+    roughness: 0.25,
+  });
+
+  const weaponCore = new THREE.MeshStandardMaterial({
+    color: 0xf0fcff,
+    emissive: 0x38e8ff,
+    emissiveIntensity: 2.3,
+    toneMapped: false,
+    roughness: 0.1,
     metalness: 0.0,
   });
 
@@ -443,6 +533,8 @@ export function createMark85FinishMaterials(): Mark85FinishMaterialSet {
     color: 0xebd118,
     metalness: 0.06,
     roughness: 0.56,
+    bumpMap: textures?.armorBumpMap || null,
+    bumpScale: 0.004,
     clearcoat: 0.08,
     clearcoatRoughness: 0.5,
     envMapIntensity: 0.72,
@@ -452,6 +544,8 @@ export function createMark85FinishMaterials(): Mark85FinishMaterialSet {
     color: 0xcab00e,
     metalness: 0.08,
     roughness: 0.64,
+    bumpMap: textures?.frameBumpMap || null,
+    bumpScale: 0.006,
     clearcoat: 0.04,
     envMapIntensity: 0.6,
   });
@@ -459,7 +553,7 @@ export function createMark85FinishMaterials(): Mark85FinishMaterialSet {
   const yellowCore = new THREE.MeshStandardMaterial({
     color: 0xfff275,
     emissive: 0xc7aa00,
-    emissiveIntensity: 0.35,
+    emissiveIntensity: 0.45,
     roughness: 0.5,
     metalness: 0.05,
   });
@@ -471,6 +565,12 @@ export function createMark85FinishMaterials(): Mark85FinishMaterialSet {
     silver,
     core,
     eye,
+    weaponGunmetal,
+    weaponCarbon,
+    weaponTitanium,
+    weaponBrass,
+    weaponCoil,
+    weaponCore,
     yellowBody,
     yellowCrease,
     yellowCore,
@@ -481,6 +581,12 @@ export function createMark85FinishMaterials(): Mark85FinishMaterialSet {
       silver.dispose();
       core.dispose();
       eye.dispose();
+      weaponGunmetal.dispose();
+      weaponCarbon.dispose();
+      weaponTitanium.dispose();
+      weaponBrass.dispose();
+      weaponCoil.dispose();
+      weaponCore.dispose();
       yellowBody.dispose();
       yellowCrease.dispose();
       yellowCore.dispose();
@@ -491,7 +597,8 @@ export function createMark85FinishMaterials(): Mark85FinishMaterialSet {
 export function applyMark85FinishMode(
   target: THREE.Object3D,
   mode: Mark85ArmorFinishMode,
-  finishes: Mark85FinishMaterialSet
+  finishes: Mark85FinishMaterialSet,
+  variant: 'armor' | 'weapon' = 'armor'
 ): void {
   target.traverse((child) => {
     if (child instanceof THREE.LineSegments) {
@@ -509,6 +616,34 @@ export function applyMark85FinishMode(
     }
     const explicitRole = child.userData.armorRole as Mark85ArmorRole | undefined;
     const holoRole = String(origMat?.userData?.holoRole || 'primary');
+
+    if (variant === 'weapon') {
+      if (mode === 'yellow') {
+        if (holoRole === 'core' || holoRole === 'coil') {
+          child.material = finishes.yellowCore;
+        } else if (holoRole === 'inner') {
+          child.material = finishes.yellowCrease;
+        } else {
+          child.material = finishes.yellowBody;
+        }
+        return;
+      }
+      if (holoRole === 'core') {
+        child.material = finishes.weaponCore;
+      } else if (holoRole === 'coil') {
+        child.material = finishes.weaponCoil;
+      } else if (holoRole === 'chrome') {
+        child.material = finishes.weaponTitanium;
+      } else if (holoRole === 'detail') {
+        child.material = finishes.weaponBrass;
+      } else if (holoRole === 'inner') {
+        child.material = finishes.weaponCarbon;
+      } else {
+        child.material = finishes.weaponGunmetal;
+      }
+      return;
+    }
+
     const resolvedRole: Mark85ArmorRole =
       explicitRole ||
       (holoRole === 'core'

@@ -30,6 +30,7 @@ import {
   Smartphone,
   Sparkles,
   MessagesSquare,
+  Wrench,
 } from 'lucide-react';
 import type { ChatSession } from '../services/chatHistory';
 
@@ -43,7 +44,8 @@ export type DrawerAppTab =
   | 'learning'
   | 'tasks'
   | 'android'
-  | 'voice';
+  | 'voice'
+  | 'tools';
 
 interface Props {
   isOpen: boolean;
@@ -282,6 +284,7 @@ export const ChatHistoryDrawer: React.FC<Props> = ({
                     },
                     { id: 'chat', label: 'Google Chat', icon: MessagesSquare },
                     { id: 'music', label: 'Musik', icon: Music },
+                    { id: 'tools', label: 'Tools (10)', icon: Wrench },
                     { id: 'voice', label: 'Sprachstudio', icon: PhoneCall },
                     { id: 'android', label: 'Android USB', icon: Smartphone },
                     { id: 'learning', label: 'Einstellungen', icon: SlidersHorizontal },

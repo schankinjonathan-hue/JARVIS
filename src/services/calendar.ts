@@ -207,3 +207,80 @@ export const deleteCalendarEvent = async (eventId: string): Promise<void> => {
     throw new Error(errorData.error?.message || 'Fehler beim Löschen des Termins.');
   }
 };
+
+export function findMatchingCalendarEvents(
+  query: string,
+  events: CalendarEvent[],
+  opts?: { eventId?: string; title?: string; date?: string; time?: string; bulk?: boolean }
+): CalendarEvent[] {
+  if (!events.length) return [];
+
+  if (opts?.eventId) {
+    const exact = events.find((e) => e.id === opts.eventId);
+    if (exact) return [exact];
+  }
+
+  let pool = events.slice();
+  if (opts?.date) {
+    const targetDate = String(opts.date).slice(0, 10);
+    const byDate = pool.filter((ev) => {
+      const raw = ev.start?.dateTime || ev.start?.date || '';
+      if (!raw) return false;
+      const dStr = raw.includes('T')
+        ? new Date(raw).toLocaleDateString('en-CA', { timeZone: 'Europe/Berlin' })
+        : raw.slice(0, 10);
+      return dStr === targetDate;
+    });
+    if (byDate.length > 0) pool = byDate;
+    else if (!opts.title && !query.trim()) return [];
+  }
+
+  if (opts?.time) {
+    const timeNorm = String(opts.time).slice(0, 5);
+    const byTime = pool.filter((ev) => {
+      const raw = ev.start?.dateTime || '';
+      if (!raw) return false;
+      const tStr = new Date(raw).toLocaleTimeString('en-GB', {
+        timeZone: 'Europe/Berlin',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+      });
+      return tStr.startsWith(timeNorm);
+    });
+    if (byTime.length > 0) pool = byTime;
+  }
+
+  const rawSearch = [query, opts?.title].filter(Boolean).join(' ').trim().toLowerCase();
+  const tokens = rawSearch
+    .replace(
+      /(?:^|[\s,.;:!?])(?:lösch(?:e|en)?|loesch(?:e|en)?|entfern(?:e|en)?|absagen|sag(?:e)?|ab|streich(?:e|en)?|den|die|das|der|mein(?:en|e)?|alle|termin(?:e)?|kalendereintrag|eintrag|kalender|event|meeting|google|heute|morgen|übermorgen|um|am|uhr|bitte|aus|dem|mal|mir)(?=$|[\s,.;:!?])/gi,
+      ' '
+    )
+    .split(/\s+/)
+    .map((t) => t.trim())
+    .filter((t) => t.length >= 2);
+
+  if (tokens.length === 0) {
+    if (opts?.bulk && (opts.date || opts.time)) return pool;
+    return opts?.date || opts?.time ? pool.slice(0, 1) : [];
+  }
+
+  const scored = pool
+    .map((ev) => {
+      const haystack = `${ev.summary || ''} ${ev.location || ''} ${ev.description || ''}`.toLowerCase();
+      let score = 0;
+      for (const token of tokens) {
+        if ((ev.summary || '').toLowerCase().includes(token)) score += 5;
+        else if ((ev.location || '').toLowerCase().includes(token)) score += 2;
+        else if (haystack.includes(token)) score += 1;
+      }
+      return { event: ev, score };
+    })
+    .filter((item) => item.score > 0)
+    .sort((a, b) => b.score - a.score);
+
+  if (scored.length === 0) return [];
+  if (opts?.bulk) return scored.map((s) => s.event);
+  return [scored[0].event];
+}

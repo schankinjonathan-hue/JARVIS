@@ -54,6 +54,8 @@ interface Props {
   onConnectGoogle?: () => void;
   onMarkAsRead?: (id: string) => Promise<void>;
   onArchiveEmail?: (id: string) => Promise<void>;
+  onTrashEmail?: (id: string) => Promise<void>;
+  onRequestDeleteEmails?: (req: ConfirmationRequest) => void;
 }
 
 export const AutonomousEmailHub: React.FC<Props> = ({
@@ -75,8 +77,11 @@ export const AutonomousEmailHub: React.FC<Props> = ({
   onConnectGoogle,
   onMarkAsRead,
   onArchiveEmail,
+  onTrashEmail,
+  onRequestDeleteEmails,
 }) => {
   const [selectedEmail, setSelectedEmail] = useState<EmailMessage | null>(null);
+  const [selectedIds, setSelectedIds] = useState<Record<string, boolean>>({});
   const [customReply, setCustomReply] = useState<string>('');
   const [isSendingDiscordTest, setIsSendingDiscordTest] = useState(false);
   const [discordFeedback, setDiscordFeedback] = useState<string | null>(null);
@@ -229,6 +234,73 @@ export const AutonomousEmailHub: React.FC<Props> = ({
     setEmailStatusBanner(msg);
     if (feedbackTimerRef.current) window.clearTimeout(feedbackTimerRef.current);
     feedbackTimerRef.current = window.setTimeout(() => setEmailStatusBanner(null), 6500);
+  };
+
+  const selectedBulkEmails = useMemo(
+    () => filteredEmails.filter((e) => selectedIds[e.id]),
+    [filteredEmails, selectedIds]
+  );
+
+  const toggleSelectEmail = (id: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    setSelectedIds((prev) => ({ ...prev, [id]: !prev[id] }));
+  };
+
+  const requestDeleteEmailList = (targets: EmailMessage[]) => {
+    if (!onTrashEmail || !onRequestDeleteEmails || targets.length === 0) return;
+    if (targets.length === 1) {
+      const target = targets[0];
+      onRequestDeleteEmails({
+        type: 'delete_email',
+        title: 'E-Mail in den Papierkorb verschieben',
+        description: `Möchtest du diese E-Mail in den Gmail-Papierkorb verschieben?`,
+        details: {
+          Betreff: target.subject,
+          Von: target.isSent ? `Gesendet an ${target.to}` : target.from,
+          Datum: formatEmailDate(target.date, true),
+        },
+        confirmLabel: 'In Papierkorb',
+        onConfirm: async () => {
+          setIsMutatingEmail(true);
+          try {
+            await onTrashEmail(target.id);
+            if (selectedEmail?.id === target.id) setSelectedEmail(null);
+            setSelectedIds((prev) => {
+              const next = { ...prev };
+              delete next[target.id];
+              return next;
+            });
+            showEmailStatus('E-Mail in den Papierkorb verschoben.');
+          } finally {
+            setIsMutatingEmail(false);
+          }
+        },
+      });
+      return;
+    }
+
+    onRequestDeleteEmails({
+      type: 'delete_email',
+      title: `${targets.length} E-Mails in den Papierkorb verschieben`,
+      description: `Möchtest du alle ${targets.length} ausgewählten E-Mails in den Gmail-Papierkorb verschieben?`,
+      affectedItems: targets.map((t) => `${t.senderName}: ${t.subject}`),
+      confirmLabel: `${targets.length} löschen`,
+      onConfirm: async () => {
+        setIsMutatingEmail(true);
+        try {
+          for (const t of targets) {
+            await onTrashEmail(t.id);
+          }
+          if (selectedEmail && targets.some((t) => t.id === selectedEmail.id)) {
+            setSelectedEmail(null);
+          }
+          setSelectedIds({});
+          showEmailStatus(`${targets.length} E-Mails in den Papierkorb verschoben.`);
+        } finally {
+          setIsMutatingEmail(false);
+        }
+      },
+    });
   };
 
   const filterCounts = useMemo(() => {
@@ -1057,6 +1129,47 @@ export const AutonomousEmailHub: React.FC<Props> = ({
         </div>
       </div>
 
+      {/* Bulk action bar when emails are available */}
+      {onTrashEmail && onRequestDeleteEmails && filteredEmails.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-slate-950/75 border border-slate-800 text-xs">
+          <div className="flex items-center gap-2 text-slate-300">
+            <button
+              type="button"
+              onClick={() => {
+                if (selectedBulkEmails.length === filteredEmails.length) {
+                  setSelectedIds({});
+                } else {
+                  const next: Record<string, boolean> = {};
+                  for (const item of filteredEmails) next[item.id] = true;
+                  setSelectedIds(next);
+                }
+              }}
+              className="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs text-slate-200 transition cursor-pointer whitespace-nowrap"
+            >
+              {selectedBulkEmails.length === filteredEmails.length
+                ? 'Auswahl aufheben'
+                : `Alle ${filteredEmails.length} markieren`}
+            </button>
+            {selectedBulkEmails.length > 0 && (
+              <span className="text-cyan-300 font-medium tabular-nums">
+                {selectedBulkEmails.length} ausgewählt
+              </span>
+            )}
+          </div>
+          {selectedBulkEmails.length > 0 && (
+            <button
+              type="button"
+              disabled={isMutatingEmail}
+              onClick={() => requestDeleteEmailList(selectedBulkEmails)}
+              className="px-3 py-1.5 rounded-lg bg-rose-600/20 hover:bg-rose-600/35 border border-rose-500/40 text-rose-200 font-semibold text-xs flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap disabled:opacity-50"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>{selectedBulkEmails.length} in Papierkorb</span>
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Email Stream & Detail Split View */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
         {/* Email list */}
@@ -1101,6 +1214,20 @@ export const AutonomousEmailHub: React.FC<Props> = ({
               >
                 <div className="flex items-center justify-between gap-2 mb-1.5">
                   <div className="flex items-center gap-2 min-w-0">
+                    {onTrashEmail && onRequestDeleteEmails && (
+                      <button
+                        type="button"
+                        onClick={(e) => toggleSelectEmail(email.id, e)}
+                        aria-label={selectedIds[email.id] ? 'Auswahl aufheben' : 'E-Mail auswählen'}
+                        className={`w-4 h-4 rounded border flex items-center justify-center shrink-0 transition cursor-pointer ${
+                          selectedIds[email.id]
+                            ? 'bg-cyan-400 border-cyan-400 text-slate-950'
+                            : 'bg-slate-900 border-slate-600 hover:border-cyan-400'
+                        }`}
+                      >
+                        {selectedIds[email.id] && <Check className="w-3 h-3" />}
+                      </button>
+                    )}
                     {email.isUnread && !email.isSent && (
                       <span className="w-2 h-2 rounded-full bg-cyan-400 shrink-0" aria-label="Ungelesen" />
                     )}
@@ -1108,13 +1235,29 @@ export const AutonomousEmailHub: React.FC<Props> = ({
                       {email.isSent ? `An: ${email.to || email.senderName}` : email.senderName}
                     </span>
                   </div>
-                  {email.isSent ? (
-                    <span className="px-2 py-0.5 text-[11px] font-medium rounded-md bg-emerald-950/80 text-emerald-300 border border-emerald-500/40 shrink-0">
-                      Gesendet
-                    </span>
-                  ) : (
-                    getCategoryLabel(email)
-                  )}
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {email.isSent ? (
+                      <span className="px-2 py-0.5 text-[11px] font-medium rounded-md bg-emerald-950/80 text-emerald-300 border border-emerald-500/40 shrink-0">
+                        Gesendet
+                      </span>
+                    ) : (
+                      getCategoryLabel(email)
+                    )}
+                    {onTrashEmail && onRequestDeleteEmails && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          requestDeleteEmailList([email]);
+                        }}
+                        title="In Papierkorb verschieben"
+                        aria-label="E-Mail löschen"
+                        className="p-1 rounded-md text-slate-500 hover:text-rose-400 hover:bg-rose-950/40 transition cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
                 </div>
 
                 <h4 className="text-sm font-medium text-white mb-1 truncate">{email.subject}</h4>
@@ -1291,6 +1434,19 @@ export const AutonomousEmailHub: React.FC<Props> = ({
                   >
                     <Archive className="w-3.5 h-3.5" />
                     <span className="hidden sm:inline">Archiv</span>
+                  </button>
+                )}
+
+                {onTrashEmail && onRequestDeleteEmails && (
+                  <button
+                    type="button"
+                    disabled={isMutatingEmail}
+                    onClick={() => requestDeleteEmailList([selectedEmail])}
+                    className="text-xs text-rose-300 hover:text-white px-2.5 py-1 rounded-lg bg-rose-950/50 hover:bg-rose-600/80 border border-rose-500/40 flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-50 transition"
+                    title="E-Mail in den Papierkorb verschieben"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">Löschen</span>
                   </button>
                 )}
 
